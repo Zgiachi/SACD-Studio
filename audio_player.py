@@ -23,6 +23,7 @@ from sacd_extractor import (
     SacdAreaInfo,
     SacdDiscInfo,
     SacdTrackInfo,
+    _build_pcm_af_filter,
     _extract_raw_frames,
     _produce_dsf_from_frames,
     find_ffmpeg,
@@ -38,6 +39,10 @@ class QuickAuditionPlayer:
         self._mci_open = False
         self._alias = "sacd_audition"
         self._current_wav: Optional[str] = None
+        self._wav_raw: Optional[str] = None
+        self._wav_mastered: Optional[str] = None
+        self._ab_mode: str = "mastered"  # "mastered" | "raw"
+        self._volume: int = 85
         self._current_label: str = ""
         self._duration_sec: float = 0.0
         self._state: str = "stopped"  # stopped | loading | playing | paused
@@ -45,6 +50,14 @@ class QuickAuditionPlayer:
         self._play_started_ts: float = 0.0
         self._load_seq: int = 0
         atexit.register(self.cleanup)
+
+    @property
+    def ab_mode(self) -> str:
+        return self._ab_mode
+
+    @property
+    def volume(self) -> int:
+        return self._volume
 
     def cleanup(self) -> None:
         self.stop()
@@ -70,15 +83,40 @@ class QuickAuditionPlayer:
             fr = w.getframerate() or 48000
             return w.getnframes() / float(fr)
 
+    def set_volume(self, vol_0_100: int) -> int:
+        """Set playback volume in range 0..100 (applies live on Windows MCI and at launch on ffplay)."""
+        with self._lock:
+            v = max(0, min(100, int(vol_0_100)))
+            self._volume = v
+            if sys.platform == "win32" and self._mci_open:
+                try:
+                    self._mci(f"setaudio {self._alias} volume to {v * 10}")
+                except Exception:
+                    pass
+            return v
+
     def prepare_iso_track_preview(
         self,
         disc: SacdDiscInfo,
         area: SacdAreaInfo,
         track: SacdTrackInfo,
         max_sec: Optional[float] = None,
+        mastering_preview: bool = True,
+        pcm_gain_db: float = 6.0,
+        pcm_lpf_hz: Optional[int] = 30000,
+        limiter_mode: str = "limiter",
+        downmix_mode: str = "bs775",
+        dc_block: bool = False,
+        phase_invert: bool = False,
+        channel_map: str = "default",
     ) -> str:
-        """Render an SACD ISO track to a cached 48 kHz stereo preview WAV."""
-        key = f"iso|{os.path.abspath(disc.iso_path)}|{area.toc_start_lsn}|{track.index}|{track.start_lsn}|{max_sec or ''}"
+        """Render an SACD ISO track to a cached 48 kHz stereo preview WAV (Mastered or Raw A/B)."""
+        mode_tag = "mast" if mastering_preview else "raw"
+        key = (
+            f"iso|{os.path.abspath(disc.iso_path)}|{area.toc_start_lsn}|{track.index}|"
+            f"{track.start_lsn}|{max_sec or ''}|{mode_tag}|{pcm_gain_db:g}|{pcm_lpf_hz or 0}|"
+            f"{limiter_mode}|{downmix_mode}|{int(dc_block)}|{int(phase_invert)}|{channel_map}"
+        )
         h = hashlib.sha1(key.encode("utf-8", errors="ignore")).hexdigest()[:16]
         out_wav = os.path.join(self._tmp_dir, f"aud_{h}.wav")
         if os.path.isfile(out_wav) and os.path.getsize(out_wav) > 44:
@@ -92,6 +130,20 @@ class QuickAuditionPlayer:
         if not frames:
             raise ValueError(f"No audio frames found for track {track.index}.")
 
+        if mastering_preview:
+            af_chain = _build_pcm_af_filter(
+                pcm_gain_db=pcm_gain_db,
+                pcm_lpf_hz=pcm_lpf_hz,
+                limiter_mode=limiter_mode,
+                downmix_mode=downmix_mode,
+                channels=area.channels,
+                dc_block=dc_block,
+                phase_invert=phase_invert,
+                channel_map=channel_map,
+            )
+        else:
+            af_chain = "lowpass=f=30000:p=2"
+
         creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         with tempfile.TemporaryDirectory(prefix="sacd_aud_tmp_") as sub:
             tmp_dsf = os.path.join(sub, "track.dsf")
@@ -99,10 +151,9 @@ class QuickAuditionPlayer:
             cmd = [ffmpeg, "-y", "-v", "error", "-i", tmp_dsf]
             if max_sec and max_sec > 0:
                 cmd += ["-t", f"{max_sec:.3f}"]
-            cmd += [
-                "-af", "lowpass=f=30000:p=2,volume=6dB,alimiter=limit=0.98855:attack=1.5:release=50:level=0:asc=1",
-                "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le", out_wav,
-            ]
+            if af_chain:
+                cmd += ["-af", af_chain]
+            cmd += ["-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le", out_wav]
             res = subprocess.run(cmd, capture_output=True, text=True, creationflags=creation_flags)
             if res.returncode != 0 or not os.path.isfile(out_wav):
                 raise RuntimeError(f"Audition render failed: {(res.stderr or res.stdout).strip()}")
@@ -113,9 +164,22 @@ class QuickAuditionPlayer:
         file_path: str,
         start_sec: float = 0.0,
         end_sec: Optional[float] = None,
+        mastering_preview: bool = True,
+        pcm_gain_db: float = 6.0,
+        pcm_lpf_hz: Optional[int] = 30000,
+        limiter_mode: str = "limiter",
+        downmix_mode: str = "bs775",
+        dc_block: bool = False,
+        phase_invert: bool = False,
+        channel_map: str = "default",
     ) -> str:
-        """Render a local audio file (.dsf/.dff/.wv/.flac/.wav) to a cached 48 kHz stereo preview WAV."""
-        key = f"file|{os.path.abspath(file_path)}|{start_sec:.3f}|{end_sec or ''}"
+        """Render a local audio file (.dsf/.dff/.wv/.flac/.wav/.aiff/.m4a) to a cached 48 kHz stereo preview WAV."""
+        mode_tag = "mast" if mastering_preview else "raw"
+        key = (
+            f"file|{os.path.abspath(file_path)}|{start_sec:.3f}|{end_sec or ''}|{mode_tag}|"
+            f"{pcm_gain_db:g}|{pcm_lpf_hz or 0}|{limiter_mode}|{downmix_mode}|"
+            f"{int(dc_block)}|{int(phase_invert)}|{channel_map}"
+        )
         h = hashlib.sha1(key.encode("utf-8", errors="ignore")).hexdigest()[:16]
         out_wav = os.path.join(self._tmp_dir, f"aud_{h}.wav")
         if os.path.isfile(out_wav) and os.path.getsize(out_wav) > 44:
@@ -135,8 +199,22 @@ class QuickAuditionPlayer:
             if end_sec is not None:
                 cmd += ["-to", f"{end_sec:.6f}"]
             cmd += ["-i", src_path]
-            if is_dsd:
-                cmd += ["-af", "lowpass=f=30000:p=2,volume=6dB,alimiter=limit=0.98855:attack=1.5:release=50:level=0:asc=1"]
+            if mastering_preview:
+                gain = pcm_gain_db if is_dsd else 0.0
+                af_chain = _build_pcm_af_filter(
+                    pcm_gain_db=gain,
+                    pcm_lpf_hz=pcm_lpf_hz if is_dsd else None,
+                    limiter_mode=limiter_mode,
+                    downmix_mode=downmix_mode,
+                    channels=2,
+                    dc_block=dc_block,
+                    phase_invert=phase_invert,
+                    channel_map=channel_map,
+                )
+            else:
+                af_chain = "lowpass=f=30000:p=2" if is_dsd else None
+            if af_chain:
+                cmd += ["-af", af_chain]
             cmd += ["-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le", out_wav]
             res = subprocess.run(cmd, capture_output=True, text=True, creationflags=creation_flags)
             if res.returncode != 0 or not os.path.isfile(out_wav):
@@ -189,13 +267,22 @@ class QuickAuditionPlayer:
                 self._mci(f'open "{safe_path}" type waveaudio alias {self._alias}')
                 self._mci_open = True
                 self._mci(f"set {self._alias} time format milliseconds")
+                try:
+                    self._mci(f"setaudio {self._alias} volume to {self._volume * 10}")
+                except Exception:
+                    pass
                 ms = int(round(pos_sec * 1000.0))
                 self._mci(f"play {self._alias} from {ms}")
             else:
                 ffplay = find_tool_binary("ffplay")
                 if not ffplay:
                     raise FileNotFoundError("ffplay not found for audio audition.")
-                cmd = [ffplay, "-nodisp", "-autoexit", "-loglevel", "quiet", "-ss", f"{pos_sec:.3f}", wav_path]
+                cmd = [
+                    ffplay, "-nodisp", "-autoexit", "-loglevel", "quiet",
+                    "-volume", str(self._volume),
+                    "-ss", f"{pos_sec:.3f}",
+                    wav_path,
+                ]
                 self._proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
             self._play_offset_sec = pos_sec
@@ -210,6 +297,55 @@ class QuickAuditionPlayer:
         label: str = "",
         on_ready: Optional[Callable[[], None]] = None,
         on_error: Optional[Callable[[str], None]] = None,
+        pcm_gain_db: float = 6.0,
+        pcm_lpf_hz: Optional[int] = 30000,
+        limiter_mode: str = "limiter",
+        downmix_mode: str = "bs775",
+        dc_block: bool = False,
+        phase_invert: bool = False,
+        channel_map: str = "default",
+    ) -> None:
+        return self.play_iso_track_ab(
+            disc,
+            area,
+            track,
+            label=label,
+            on_ready=on_ready,
+            on_error=on_error,
+            pcm_gain_db=pcm_gain_db,
+            pcm_lpf_hz=pcm_lpf_hz,
+            limiter_mode=limiter_mode,
+            downmix_mode=downmix_mode,
+            dc_block=dc_block,
+            phase_invert=phase_invert,
+            channel_map=channel_map,
+        )
+
+    def play_iso_track(
+        self,
+        disc: SacdDiscInfo,
+        area: SacdAreaInfo,
+        track: SacdTrackInfo,
+        label: str = "",
+        **kwargs,
+    ) -> None:
+        self.play_iso_track_ab(disc, area, track, label=label, **kwargs)
+
+    def play_iso_track_ab(
+        self,
+        disc: SacdDiscInfo,
+        area: SacdAreaInfo,
+        track: SacdTrackInfo,
+        label: str = "",
+        on_ready: Optional[Callable[[], None]] = None,
+        on_error: Optional[Callable[[str], None]] = None,
+        pcm_gain_db: float = 6.0,
+        pcm_lpf_hz: Optional[int] = 30000,
+        limiter_mode: str = "limiter",
+        downmix_mode: str = "bs775",
+        dc_block: bool = False,
+        phase_invert: bool = False,
+        channel_map: str = "default",
     ) -> None:
         with self._lock:
             self._load_seq += 1
@@ -220,11 +356,32 @@ class QuickAuditionPlayer:
 
         def worker():
             try:
-                wav_p = self.prepare_iso_track_preview(disc, area, track)
+                wav_mast = self.prepare_iso_track_preview(
+                    disc,
+                    area,
+                    track,
+                    mastering_preview=True,
+                    pcm_gain_db=pcm_gain_db,
+                    pcm_lpf_hz=pcm_lpf_hz,
+                    limiter_mode=limiter_mode,
+                    downmix_mode=downmix_mode,
+                    dc_block=dc_block,
+                    phase_invert=phase_invert,
+                    channel_map=channel_map,
+                )
+                wav_raw = self.prepare_iso_track_preview(
+                    disc,
+                    area,
+                    track,
+                    mastering_preview=False,
+                )
                 with self._lock:
                     if seq != self._load_seq:
                         return
-                self._play_wav_from(wav_p, 0.0)
+                    self._wav_mastered = wav_mast
+                    self._wav_raw = wav_raw
+                    active_wav = wav_mast if self._ab_mode == "mastered" else wav_raw
+                self._play_wav_from(active_wav, 0.0)
                 if on_ready:
                     on_ready()
             except Exception as exc:
@@ -235,6 +392,31 @@ class QuickAuditionPlayer:
                     on_error(str(exc))
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def toggle_ab_mode(self) -> str:
+        """Toggle between 'mastered' and 'raw' preview seamlessly at the current playback timestamp."""
+        play_target: Optional[str] = None
+        play_pos = 0.0
+        with self._lock:
+            new_mode = "raw" if self._ab_mode == "mastered" else "mastered"
+            self._ab_mode = new_mode
+            cand = self._wav_mastered if new_mode == "mastered" else self._wav_raw
+            if cand and os.path.isfile(cand):
+                if self._state == "playing":
+                    if sys.platform == "win32" and self._mci_open:
+                        try:
+                            play_pos = int(self._mci(f"status {self._alias} position")) / 1000.0
+                        except Exception:
+                            play_pos = self._play_offset_sec + (time.monotonic() - self._play_started_ts)
+                    else:
+                        play_pos = self._play_offset_sec + (time.monotonic() - self._play_started_ts)
+                    play_target = cand
+                else:
+                    self._current_wav = cand
+                    self._duration_sec = self._wav_duration(cand)
+        if play_target:
+            self._play_wav_from(play_target, play_pos)
+        return new_mode
 
     def pause_or_resume(self) -> str:
         with self._lock:

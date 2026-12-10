@@ -9,12 +9,16 @@ Generates a 2,048-byte/sector SACD ISO image from .dsf, .dff, or .wv tracks.
 
 import os
 import struct
+import subprocess
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from typing import List, Optional, Tuple
 
 import numpy as np
 
-from dsd_reader import DsdTrack, load_dsd_track, load_pcm_float32, modulate_pcm_to_dsd
+from dsd_reader import DsdTrack, _write_dsd64_dsf_from_track, load_dsd_track, load_pcm_float32, modulate_pcm_to_dsd
 from dst_encoder import encode_track_to_dst
+from tools_manager import get_parallel_workers
 
 SECTOR_SIZE = 2048
 DSD_FRAME_BYTES_PER_CH = 4704  # 2822400 / 8 / 75 = 4704 bytes/ch per 1/75s frame
@@ -524,7 +528,232 @@ def _build_area_toc(
 
 
 def _is_pcm_file(path: str) -> bool:
-    return bool(path) and os.path.splitext(path)[1].lower() in (".flac", ".wav")
+    return bool(path) and os.path.splitext(path)[1].lower() in (".flac", ".wav", ".aiff", ".aif", ".m4a")
+
+
+def _load_iso_source_track(
+    trk: DsdTrack,
+    use_dst: bool = False,
+    sdm_order: str = "5th",
+    sdm_dither: str = "tpdf",
+    dsd_preset: str = "balanced",
+    custom_profile: Optional[dict] = None,
+    dc_block: bool = False,
+    phase_invert: bool = False,
+    channel_map: str = "default",
+    workers: int = 0,
+    allow_dst_passthrough: bool = True,
+) -> Tuple[str, object]:
+    """Load an ISO-sourced track for lossless compilation / re-authoring."""
+    from dst_encoder import _find_cladst
+    from sacd_extractor import _extract_raw_frames, _write_dff, inspect_sacd_iso
+
+    disc = inspect_sacd_iso(trk.iso_source_path)
+    if not disc.areas:
+        raise ValueError(f"No audio areas found in '{os.path.basename(trk.iso_source_path)}'.")
+    a_idx = max(0, min(trk.iso_area_index, len(disc.areas) - 1))
+    area = disc.areas[a_idx]
+    frames, src_is_dst = _extract_raw_frames(disc, trk.iso_start_lsn, trk.iso_length_lsn)
+    if not frames:
+        raise ValueError(f"No audio frames found for ISO track '{trk.title}'.")
+
+    has_dsp = bool(dc_block or phase_invert or (channel_map or "default") != "default")
+    has_trim = bool((trk.start_sec or 0.0) > 0.0 or trk.end_sec is not None)
+    if src_is_dst and use_dst and allow_dst_passthrough and not has_dsp and not has_trim and (trk.pregap_sec or 0.0) <= 0.0:
+        return ("dst_frames", frames)
+
+    if src_is_dst:
+        cladst = _find_cladst()
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        with tempfile.TemporaryDirectory(prefix="sacd_isrc_") as tmp:
+            tmp_dff = os.path.join(tmp, "dst.dff")
+            tmp_dsf = os.path.join(tmp, "dec.dsf")
+            _write_dff(frames, area.channels, area.sample_rate, tmp_dff, is_dst=True)
+            res = subprocess.run([cladst, "-d", "-f", tmp_dff, tmp_dsf], capture_output=True, text=True, creationflags=creation_flags)
+            if res.returncode != 0 or not os.path.isfile(tmp_dsf):
+                raise RuntimeError(f"DST decode failed for '{trk.title}': {(res.stderr or res.stdout).strip()}")
+            loaded = load_dsd_track(
+                tmp_dsf,
+                start_sec=trk.start_sec,
+                end_sec=trk.end_sec,
+                sdm_order=sdm_order,
+                sdm_dither=sdm_dither,
+                dsd_preset=dsd_preset,
+                custom_profile=custom_profile,
+                dc_block=dc_block,
+                phase_invert=phase_invert,
+                channel_map=channel_map,
+                workers=workers,
+            )
+    else:
+        raw = b"".join(frames)
+        ch = area.channels
+        ch_data = [raw[c::ch] for c in range(ch)]
+        if has_trim and ch_data:
+            s_byte = max(0, int(round((trk.start_sec or 0.0) * area.sample_rate)) // 8)
+            e_byte = len(ch_data[0]) if trk.end_sec is None else max(s_byte, int(round(trk.end_sec * area.sample_rate)) // 8)
+            ch_data = [c[s_byte:e_byte] for c in ch_data]
+        loaded = DsdTrack(
+            title=trk.title,
+            channels=ch,
+            sample_rate=area.sample_rate,
+            sample_count=len(ch_data[0]) * 8 if ch_data else 0,
+            channel_data=ch_data,
+        )
+        if has_dsp:
+            with tempfile.TemporaryDirectory(prefix="sacd_isodsp_") as tmp:
+                tmp_dsf = os.path.join(tmp, "plain.dsf")
+                _write_dsd64_dsf_from_track(loaded, tmp_dsf)
+                loaded = load_dsd_track(
+                    tmp_dsf,
+                    sdm_order=sdm_order,
+                    sdm_dither=sdm_dither,
+                    dsd_preset=dsd_preset,
+                    custom_profile=custom_profile,
+                    dc_block=dc_block,
+                    phase_invert=phase_invert,
+                    channel_map=channel_map,
+                    workers=workers,
+                )
+
+    loaded.title = trk.title
+    loaded.artist = trk.artist
+    loaded.album = trk.album
+    loaded.album_artist = trk.album_artist
+    loaded.composer = trk.composer
+    loaded.songwriter = trk.songwriter
+    loaded.arranger = trk.arranger
+    loaded.isrc = trk.isrc
+    loaded.year = trk.year
+    loaded.genre = trk.genre
+    loaded.source_path = trk.source_path or trk.iso_source_path
+    loaded.pregap_sec = trk.pregap_sec
+    return ("dsd_track", loaded)
+
+
+def _make_downmixed_stereo_tracks(
+    mch_tracks: List[DsdTrack],
+    progress_cb=None,
+    step_offset: int = 0,
+    total_steps: int = 1,
+    cancel_event=None,
+    gapless: bool = True,
+    sdm_order: str = "5th",
+    sdm_dither: str = "tpdf",
+    dsd_preset: str = "balanced",
+    custom_profile: Optional[dict] = None,
+    dc_block: bool = False,
+    phase_invert: bool = False,
+    channel_map: str = "default",
+    workers: int = 0,
+) -> List[DsdTrack]:
+    """Generate Stereo 2.0 tracks from multichannel tracks via ITU-R BS.775 downmix."""
+    stereo_out: List[DsdTrack] = []
+    pcm_sdm_states = None
+    for idx, trk in enumerate(mch_tracks):
+        if cancel_event is not None and cancel_event.is_set():
+            raise BuildCancelledError("Build cancelled by user.")
+        if progress_cb:
+            progress_cb(step_offset + idx, total_steps, f"Downmixing BS.775 Stereo track {idx + 1}/{len(mch_tracks)}: {trk.title}")
+        if (trk.pregap_sec or 0.0) > 0.0:
+            pcm_sdm_states = None
+
+        if trk.channel_data:
+            pcm_sdm_states = None
+            with tempfile.TemporaryDirectory(prefix="sacd_dmix_") as tmp:
+                tmp_dsf = os.path.join(tmp, "mch.dsf")
+                _write_dsd64_dsf_from_track(trk, tmp_dsf)
+                st_trk = load_dsd_track(
+                    tmp_dsf,
+                    start_sec=trk.start_sec,
+                    end_sec=trk.end_sec,
+                    sdm_order=sdm_order,
+                    sdm_dither=sdm_dither,
+                    dsd_preset=dsd_preset,
+                    custom_profile=custom_profile,
+                    downmix_stereo=True,
+                    dc_block=dc_block,
+                    phase_invert=phase_invert,
+                    channel_map=channel_map,
+                    workers=workers,
+                )
+        elif trk.iso_source_path:
+            pcm_sdm_states = None
+            _kind, loaded = _load_iso_source_track(trk, use_dst=False, workers=workers)
+            with tempfile.TemporaryDirectory(prefix="sacd_dmix_iso_") as tmp:
+                tmp_dsf = os.path.join(tmp, "iso_mch.dsf")
+                _write_dsd64_dsf_from_track(loaded, tmp_dsf)
+                st_trk = load_dsd_track(
+                    tmp_dsf,
+                    sdm_order=sdm_order,
+                    sdm_dither=sdm_dither,
+                    dsd_preset=dsd_preset,
+                    custom_profile=custom_profile,
+                    downmix_stereo=True,
+                    dc_block=dc_block,
+                    phase_invert=phase_invert,
+                    channel_map=channel_map,
+                    workers=workers,
+                )
+        elif _is_pcm_file(trk.source_path):
+            samples = load_pcm_float32(
+                trk.source_path,
+                trk.channels,
+                start_sec=trk.start_sec,
+                end_sec=trk.end_sec,
+                dsd_preset=dsd_preset,
+                downmix_stereo=True,
+                dc_block=dc_block,
+                phase_invert=phase_invert,
+                channel_map=channel_map,
+            )
+            ch_data, pcm_sdm_states = modulate_pcm_to_dsd(
+                samples,
+                sdm_order=sdm_order,
+                sdm_dither=sdm_dither,
+                dsd_preset=dsd_preset,
+                sdm_states=pcm_sdm_states if gapless else None,
+                custom_profile=custom_profile,
+                workers=workers,
+            )
+            st_trk = DsdTrack(
+                title=trk.title,
+                channels=2,
+                sample_rate=2822400,
+                sample_count=len(ch_data[0]) * 8 if ch_data else 0,
+                channel_data=ch_data,
+            )
+        else:
+            pcm_sdm_states = None
+            st_trk = load_dsd_track(
+                trk.source_path,
+                start_sec=trk.start_sec,
+                end_sec=trk.end_sec,
+                sdm_order=sdm_order,
+                sdm_dither=sdm_dither,
+                dsd_preset=dsd_preset,
+                custom_profile=custom_profile,
+                downmix_stereo=True,
+                dc_block=dc_block,
+                phase_invert=phase_invert,
+                channel_map=channel_map,
+                workers=workers,
+            )
+
+        st_trk.title = trk.title
+        st_trk.artist = trk.artist
+        st_trk.album = trk.album
+        st_trk.album_artist = trk.album_artist
+        st_trk.composer = trk.composer
+        st_trk.songwriter = trk.songwriter
+        st_trk.arranger = trk.arranger
+        st_trk.isrc = trk.isrc
+        st_trk.year = trk.year
+        st_trk.genre = trk.genre
+        st_trk.source_path = trk.source_path
+        st_trk.pregap_sec = trk.pregap_sec
+        stereo_out.append(st_trk)
+    return stereo_out
 
 
 def _prepare_area(
@@ -542,6 +771,11 @@ def _prepare_area(
     sdm_order: str = "5th",
     sdm_dither: str = "tpdf",
     dsd_preset: str = "balanced",
+    custom_profile: Optional[dict] = None,
+    dc_block: bool = False,
+    phase_invert: bool = False,
+    channel_map: str = "default",
+    workers: int = 0,
 ):
     channels = tracks[0].channels
     for t in tracks:
@@ -568,13 +802,16 @@ def _prepare_area(
     cur_frame = 0
     area_label = f"{channels}ch" if is_multichannel else "Stereo"
     mode_label = "DST-encoding" if use_dst else "Packing"
+    eff_workers = 1 if workers == 1 else get_parallel_workers(workers)
+    use_parallel_dst = bool(use_dst and eff_workers > 1 and len(tracks) > 1)
 
     pcm_sdm_states = None
     pending_pcm: Optional[Tuple[int, np.ndarray]] = None
     carry_ch: Optional[List[bytes]] = None
     unit_bytes = DSD_FRAME_BYTES_PER_CH * (3 if (not use_dst and not is_multichannel) else 1)
 
-    for idx, trk in enumerate(tracks):
+    def _prepare_single_track(idx: int, trk: DsdTrack):
+        nonlocal pcm_sdm_states, pending_pcm, carry_ch
         if cancel_event is not None and cancel_event.is_set():
             raise BuildCancelledError("Build cancelled by user.")
         if progress_cb:
@@ -586,10 +823,29 @@ def _prepare_area(
 
         active_trk = trk
         if not trk.channel_data:
-            if not trk.source_path:
+            if not trk.source_path and not trk.iso_source_path:
                 raise ValueError(f"Track '{trk.title}' has no audio data or source_path.")
 
-            if _is_pcm_file(trk.source_path):
+            if trk.iso_source_path:
+                pcm_sdm_states = None
+                kind, payload = _load_iso_source_track(
+                    trk,
+                    use_dst=use_dst,
+                    sdm_order=sdm_order,
+                    sdm_dither=sdm_dither,
+                    dsd_preset=dsd_preset,
+                    custom_profile=custom_profile,
+                    dc_block=dc_block,
+                    phase_invert=phase_invert,
+                    channel_map=channel_map,
+                    workers=eff_workers,
+                    allow_dst_passthrough=(carry_ch is None),
+                )
+                if kind == "dst_frames":
+                    carry_ch = None
+                    return ("dst_frames", payload, pregap_frames)
+                active_trk = payload
+            elif _is_pcm_file(trk.source_path):
                 if pending_pcm is not None and pending_pcm[0] == idx:
                     samples = pending_pcm[1]
                     pending_pcm = None
@@ -600,12 +856,16 @@ def _prepare_area(
                         start_sec=trk.start_sec,
                         end_sec=trk.end_sec,
                         dsd_preset=dsd_preset,
+                        dc_block=dc_block,
+                        phase_invert=phase_invert,
+                        channel_map=channel_map,
                     )
 
                 if crossfade_sec > 0.0 and idx + 1 < len(tracks):
                     nxt = tracks[idx + 1]
                     if (
                         not nxt.channel_data
+                        and not nxt.iso_source_path
                         and _is_pcm_file(nxt.source_path)
                         and (nxt.pregap_sec or 0.0) <= 0.0
                     ):
@@ -615,6 +875,9 @@ def _prepare_area(
                             start_sec=nxt.start_sec,
                             end_sec=nxt.end_sec,
                             dsd_preset=dsd_preset,
+                            dc_block=dc_block,
+                            phase_invert=phase_invert,
+                            channel_map=channel_map,
                         )
                         cf_n = min(int(round(crossfade_sec * 352800)), len(samples) // 3, len(nxt_samples) // 3)
                         if cf_n > 0:
@@ -631,6 +894,8 @@ def _prepare_area(
                     sdm_dither=sdm_dither,
                     dsd_preset=dsd_preset,
                     sdm_states=pcm_sdm_states if gapless else None,
+                    custom_profile=custom_profile,
+                    workers=eff_workers,
                 )
                 active_trk = DsdTrack(
                     title=trk.title,
@@ -659,6 +924,11 @@ def _prepare_area(
                     sdm_order=sdm_order,
                     sdm_dither=sdm_dither,
                     dsd_preset=dsd_preset,
+                    custom_profile=custom_profile,
+                    dc_block=dc_block,
+                    phase_invert=phase_invert,
+                    channel_map=channel_map,
+                    workers=eff_workers,
                 )
                 active_trk.title = trk.title
                 active_trk.artist = trk.artist
@@ -716,14 +986,10 @@ def _prepare_area(
 
         active_trk.channel_data = ch_bufs
         active_trk.sample_count = min(len(c) for c in ch_bufs) * 8 if ch_bufs else 0
+        return ("dsd_track", active_trk, pregap_frames)
 
-        if use_dst:
-            data, fcnt = _pack_track_dst(active_trk, cur_frame)
-        elif is_multichannel:
-            data, fcnt = _pack_track_multichannel(active_trk, cur_frame)
-        else:
-            data, fcnt = _pack_track_stereo_3_in_14(active_trk, cur_frame)
-
+    def _record_packed(data: bytes, fcnt: int, pregap_frames: int):
+        nonlocal cur_lsn, cur_frame
         slen = len(data) // SECTOR_SIZE
         packed_tracks.append(data)
         track_lsns.append(cur_lsn)
@@ -733,6 +999,38 @@ def _prepare_area(
         track_active_frames.append(max(0, fcnt - pregap_frames))
         cur_lsn += slen
         cur_frame += fcnt
+
+    if use_parallel_dst:
+        encoded_items: List[Optional[Tuple[List[bytes], int]]] = [None] * len(tracks)
+        in_flight: List[Tuple[int, object, int]] = []
+        with ThreadPoolExecutor(max_workers=min(eff_workers, len(tracks))) as pool:
+            for idx, trk in enumerate(tracks):
+                kind, payload, pregap_frames = _prepare_single_track(idx, trk)
+                if kind == "dst_frames":
+                    encoded_items[idx] = (payload, pregap_frames)
+                else:
+                    while len(in_flight) >= eff_workers:
+                        done_idx, done_fut, done_pg = in_flight.pop(0)
+                        encoded_items[done_idx] = (done_fut.result(), done_pg)
+                    in_flight.append((idx, pool.submit(encode_track_to_dst, payload), pregap_frames))
+            for done_idx, done_fut, done_pg in in_flight:
+                encoded_items[done_idx] = (done_fut.result(), done_pg)
+        for item in encoded_items:
+            dst_frames, pregap_frames = item  # type: ignore[misc]
+            data, fcnt = _pack_dst_frames(dst_frames, channels, cur_frame)
+            _record_packed(data, fcnt, pregap_frames)
+    else:
+        for idx, trk in enumerate(tracks):
+            kind, payload, pregap_frames = _prepare_single_track(idx, trk)
+            if kind == "dst_frames":
+                data, fcnt = _pack_dst_frames(payload, channels, cur_frame)
+            elif use_dst:
+                data, fcnt = _pack_track_dst(payload, cur_frame)
+            elif is_multichannel:
+                data, fcnt = _pack_track_multichannel(payload, cur_frame)
+            else:
+                data, fcnt = _pack_track_stereo_3_in_14(payload, cur_frame)
+            _record_packed(data, fcnt, pregap_frames)
 
     toc2_lsn = cur_lsn
     area_toc = _build_area_toc(
@@ -780,11 +1078,18 @@ def build_sacd_iso(
     sdm_order: str = "5th",
     sdm_dither: str = "tpdf",
     dsd_preset: str = "balanced",
+    custom_profile: Optional[dict] = None,
+    auto_stereo_downmix: bool = False,
+    dc_block: bool = False,
+    phase_invert: bool = False,
+    channel_map: str = "default",
+    workers: int = 0,
 ):
     """
     Build an SACD ISO from stereo tracks (`tracks`), multichannel tracks (`mch_tracks`), or both.
     Supports DST compression, gapless authoring, PCM crossfades, INDEX 00 pre-gaps,
-    and selectable SDM order/dither + DSD downsampling quality presets.
+    custom SDM JSON profiles (orders 3-8), mastering DSP (DC block, phase invert, channel remap),
+    ITU-R BS.775 Auto Dual-Area stereo downmix, lossless ISO track compilation, and parallel encoding.
     """
     stereo_list: List[DsdTrack] = []
     mch_list: List[DsdTrack] = list(mch_tracks) if mch_tracks else []
@@ -800,24 +1105,51 @@ def build_sacd_iso(
     if not stereo_list and not mch_list:
         raise ValueError("At least one stereo or multichannel DSD track is required.")
 
-    total_steps = len(stereo_list) + len(mch_list) + 1
+    extra_downmix_steps = len(mch_list) if (auto_stereo_downmix and mch_list and not stereo_list) else 0
+    total_steps = len(stereo_list) + len(mch_list) + extra_downmix_steps * 2 + 1
+    step_cursor = 0
+
+    if auto_stereo_downmix and mch_list and not stereo_list:
+        stereo_list = _make_downmixed_stereo_tracks(
+            mch_list,
+            progress_cb=progress_cb,
+            step_offset=0,
+            total_steps=total_steps,
+            cancel_event=cancel_event,
+            gapless=gapless,
+            sdm_order=sdm_order,
+            sdm_dither=sdm_dither,
+            dsd_preset=dsd_preset,
+            custom_profile=custom_profile,
+            dc_block=dc_block,
+            phase_invert=phase_invert,
+            channel_map=channel_map,
+            workers=workers,
+        )
+        step_cursor += len(mch_list)
+
     cur_lsn = AREA_TOC_START_LSN
     area1 = None
     area2 = None
 
     if stereo_list:
         area1 = _prepare_area(
-            stereo_list, False, cur_lsn, album_artist, 0, total_steps, progress_cb,
+            stereo_list, False, cur_lsn, album_artist, step_cursor, total_steps, progress_cb,
             use_dst=use_dst, cancel_event=cancel_event, gapless=gapless,
             crossfade_sec=crossfade_sec, sdm_order=sdm_order, sdm_dither=sdm_dither, dsd_preset=dsd_preset,
+            custom_profile=custom_profile, dc_block=dc_block, phase_invert=phase_invert,
+            channel_map=channel_map, workers=workers,
         )
         cur_lsn = area1["next_lsn"]
+        step_cursor += len(stereo_list)
 
     if mch_list:
         area2 = _prepare_area(
-            mch_list, True, cur_lsn, album_artist, len(stereo_list), total_steps, progress_cb,
+            mch_list, True, cur_lsn, album_artist, step_cursor, total_steps, progress_cb,
             use_dst=use_dst, cancel_event=cancel_event, gapless=gapless,
             crossfade_sec=crossfade_sec, sdm_order=sdm_order, sdm_dither=sdm_dither, dsd_preset=dsd_preset,
+            custom_profile=custom_profile, dc_block=dc_block, phase_invert=phase_invert,
+            channel_map=channel_map, workers=workers,
         )
         cur_lsn = area2["next_lsn"]
 
