@@ -91,6 +91,9 @@ class DsdTrack:
     album: str = ""
     album_artist: str = ""
     composer: str = ""
+    songwriter: str = ""
+    arranger: str = ""
+    isrc: str = ""
     year: Optional[int] = None
     genre: str = ""
     source_path: str = ""
@@ -147,6 +150,9 @@ def _parse_id3v2(data: bytes) -> Dict[str, str]:
         "TPE2": "album_artist",
         "TALB": "album",
         "TCOM": "composer",
+        "TEXT": "songwriter",
+        "TPE4": "arranger",
+        "TSRC": "isrc",
         "TDRC": "year",
         "TYER": "year",
         "TCON": "genre",
@@ -214,6 +220,10 @@ def _parse_apev2_from_file(path: str) -> Dict[str, str]:
         "albumartist": "album_artist",
         "album": "album",
         "composer": "composer",
+        "songwriter": "songwriter",
+        "lyricist": "songwriter",
+        "arranger": "arranger",
+        "isrc": "isrc",
         "year": "year",
         "date": "year",
         "genre": "genre",
@@ -243,6 +253,11 @@ def _parse_apev2_from_file(path: str) -> Dict[str, str]:
 def _parse_year(val: str) -> Optional[int]:
     m = re.search(r"\b(19\d{2}|20\d{2})\b", val or "")
     return int(m.group(1)) if m else None
+
+
+def _normalize_isrc(val: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9]", "", (val or "").strip()).upper()
+    return cleaned[:12]
 
 
 def _read_dsf(path: str, fallback_name: Optional[str] = None) -> DsdTrack:
@@ -308,6 +323,9 @@ def _read_dsf(path: str, fallback_name: Optional[str] = None) -> DsdTrack:
         album=tags.get("album", ""),
         album_artist=tags.get("album_artist", ""),
         composer=tags.get("composer", ""),
+        songwriter=tags.get("songwriter", ""),
+        arranger=tags.get("arranger", ""),
+        isrc=_normalize_isrc(tags.get("isrc", "")),
         year=_parse_year(tags.get("year", "")),
         genre=tags.get("genre", ""),
     )
@@ -398,6 +416,9 @@ def _read_dff(path: str, fallback_name: Optional[str] = None) -> DsdTrack:
         album=tags.get("album", ""),
         album_artist=tags.get("album_artist", ""),
         composer=tags.get("composer", ""),
+        songwriter=tags.get("songwriter", ""),
+        arranger=tags.get("arranger", ""),
+        isrc=_normalize_isrc(tags.get("isrc", "")),
         year=_parse_year(tags.get("year", "")),
         genre=tags.get("genre", ""),
     )
@@ -456,6 +477,12 @@ def _read_wv(path: str) -> DsdTrack:
         trk.album_artist = ape_tags["album_artist"]
     if not trk.composer and ape_tags.get("composer"):
         trk.composer = ape_tags["composer"]
+    if not trk.songwriter and ape_tags.get("songwriter"):
+        trk.songwriter = ape_tags["songwriter"]
+    if not trk.arranger and ape_tags.get("arranger"):
+        trk.arranger = ape_tags["arranger"]
+    if not trk.isrc and ape_tags.get("isrc"):
+        trk.isrc = _normalize_isrc(ape_tags["isrc"])
     if not trk.year and ape_tags.get("year"):
         trk.year = _parse_year(ape_tags["year"])
     if not trk.genre and ape_tags.get("genre"):
@@ -495,6 +522,9 @@ def _probe_dsf(path: str) -> DsdTrack:
         album=tags.get("album", ""),
         album_artist=tags.get("album_artist", ""),
         composer=tags.get("composer", ""),
+        songwriter=tags.get("songwriter", ""),
+        arranger=tags.get("arranger", ""),
+        isrc=_normalize_isrc(tags.get("isrc", "")),
         year=_parse_year(tags.get("year", "")),
         genre=tags.get("genre", ""),
         source_path=path,
@@ -579,6 +609,9 @@ def _probe_dff(path: str) -> DsdTrack:
         album=tags.get("album", ""),
         album_artist=tags.get("album_artist", ""),
         composer=tags.get("composer", ""),
+        songwriter=tags.get("songwriter", ""),
+        arranger=tags.get("arranger", ""),
+        isrc=_normalize_isrc(tags.get("isrc", "")),
         year=_parse_year(tags.get("year", "")),
         genre=tags.get("genre", ""),
         source_path=path,
@@ -627,6 +660,9 @@ def _probe_wv(path: str) -> DsdTrack:
         album=tags.get("album", ""),
         album_artist=tags.get("album_artist", ""),
         composer=tags.get("composer", ""),
+        songwriter=tags.get("songwriter", ""),
+        arranger=tags.get("arranger", ""),
+        isrc=_normalize_isrc(tags.get("isrc", "")),
         year=_parse_year(tags.get("year", "")),
         genre=tags.get("genre", ""),
         source_path=path,
@@ -697,6 +733,9 @@ def _probe_pcm(path: str) -> DsdTrack:
         album=raw_tags.get("album", ""),
         album_artist=raw_tags.get("album_artist") or raw_tags.get("albumartist", ""),
         composer=raw_tags.get("composer", ""),
+        songwriter=raw_tags.get("songwriter") or raw_tags.get("lyricist", ""),
+        arranger=raw_tags.get("arranger", ""),
+        isrc=_normalize_isrc(raw_tags.get("isrc", "")),
         year=_parse_year(raw_tags.get("date") or raw_tags.get("year", "")),
         genre=raw_tags.get("genre", ""),
         source_path=path,
@@ -796,6 +835,9 @@ def _downsample_high_dsd_to_dsd64(path: str, probed: DsdTrack, start_sec: float 
     trk.album = probed.album
     trk.album_artist = probed.album_artist
     trk.composer = probed.composer
+    trk.songwriter = probed.songwriter
+    trk.arranger = probed.arranger
+    trk.isrc = probed.isrc
     trk.year = probed.year
     trk.genre = probed.genre
     trk.source_path = path
@@ -830,6 +872,9 @@ def probe_cue_tracks(cue_path: str) -> List[DsdTrack]:
                 album=sp.album or base.album,
                 album_artist=sp.album_artist or base.album_artist,
                 composer=sp.composer or base.composer,
+                songwriter=sp.songwriter or base.songwriter,
+                arranger=base.arranger,
+                isrc=_normalize_isrc(sp.isrc or base.isrc),
                 year=sp.year or base.year,
                 genre=sp.genre or base.genre,
                 source_path=sp.file_path,

@@ -22,6 +22,8 @@ class CueTrackSpec:
     year: Optional[int]
     start_sec: float
     end_sec: Optional[float]  # None means until end of audio file
+    isrc: str = ""
+    songwriter: str = ""
 
 
 def _parse_cue_time(ts: str) -> float:
@@ -82,6 +84,8 @@ def parse_cue_sheet(cue_path: str) -> List[CueTrackSpec]:
                 "title": f"Track {tnum:02d}",
                 "performer": "",
                 "composer": "",
+                "songwriter": "",
+                "isrc": "",
                 "start_sec": 0.0,
             }
         elif upper.startswith("TITLE "):
@@ -99,7 +103,11 @@ def parse_cue_sheet(cue_path: str) -> List[CueTrackSpec]:
         elif upper.startswith("SONGWRITER "):
             val = _unquote(line[11:])
             if cur_trk is not None:
-                cur_trk["composer"] = val
+                cur_trk["songwriter"] = val
+                if not cur_trk["composer"]:
+                    cur_trk["composer"] = val
+        elif upper.startswith("ISRC ") and cur_trk is not None:
+            cur_trk["isrc"] = _unquote(line[5:]).replace("-", "").strip()[:12].upper()
         elif upper.startswith("INDEX 01 ") and cur_trk is not None:
             cur_trk["start_sec"] = _parse_cue_time(line[9:])
 
@@ -124,6 +132,8 @@ def parse_cue_sheet(cue_path: str) -> List[CueTrackSpec]:
                 year=year,
                 start_sec=trk["start_sec"],
                 end_sec=end_sec,
+                isrc=trk["isrc"],
+                songwriter=trk["songwriter"],
             )
         )
     return specs
@@ -134,7 +144,7 @@ def write_cue_sheet(
     album_title: str,
     album_artist: str,
     year: int,
-    track_files: List[tuple],  # list of (filename, track_index, title, performer)
+    track_files: List[tuple],  # list of (filename, track_index, title, performer[, isrc[, songwriter]])
     genre: str = "",
 ) -> str:
     """Write a standard multi-file CUE sheet for extracted tracks."""
@@ -146,7 +156,10 @@ def write_cue_sheet(
     lines.append(f'PERFORMER "{album_artist or "Unknown Artist"}"')
     lines.append(f'TITLE "{album_title or "SACD Album"}"')
 
-    for fname, idx, title, performer in track_files:
+    for entry in track_files:
+        fname, idx, title, performer = entry[0], entry[1], entry[2], entry[3]
+        isrc = entry[4] if len(entry) > 4 else ""
+        songwriter = entry[5] if len(entry) > 5 else ""
         ext = os.path.splitext(fname)[1].lower()
         ftype = "WAVE" if ext == ".wav" else "BINARY"
         lines.append(f'FILE "{fname}" {ftype}')
@@ -154,6 +167,10 @@ def write_cue_sheet(
         lines.append(f'    TITLE "{title}"')
         if performer:
             lines.append(f'    PERFORMER "{performer}"')
+        if songwriter:
+            lines.append(f'    SONGWRITER "{songwriter}"')
+        if isrc:
+            lines.append(f"    ISRC {isrc}")
         lines.append("    INDEX 01 00:00:00")
 
     with open(cue_path, "w", encoding="utf-8") as f:

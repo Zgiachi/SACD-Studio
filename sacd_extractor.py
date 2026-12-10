@@ -20,6 +20,7 @@ from typing import List, Optional, Tuple
 
 from cue_utils import write_cue_sheet
 from dst_encoder import _find_cladst
+from sacd_builder import genre_name_from_index
 
 _BIT_REV = bytes(int(f"{b:08b}"[::-1], 2) for b in range(256))
 _DSF_BLOCK = 4096
@@ -41,6 +42,10 @@ class SacdTrackInfo:
     start_lsn: int
     length_lsn: int
     duration_sec: float
+    songwriter: str = ""
+    arranger: str = ""
+    isrc: str = ""
+    start_time_str: str = ""
 
 
 @dataclass
@@ -56,6 +61,10 @@ class SacdAreaInfo:
     audio_start_lsn: int
     audio_end_lsn: int
     tracks: List[SacdTrackInfo] = field(default_factory=list)
+    toc2_start_lsn: int = 0
+    total_duration_sec: float = 0.0
+    total_audio_sectors: int = 0
+    avg_bitrate_kbps: float = 0.0
 
 
 @dataclass
@@ -68,6 +77,14 @@ class SacdDiscInfo:
     catalog: str
     year: int
     areas: List[SacdAreaInfo] = field(default_factory=list)
+    scarletbook_version: str = "1.20"
+    file_size: int = 0
+    total_sectors: int = 0
+    genre: str = ""
+    publisher: str = ""
+    copyright_str: str = ""
+    month: int = 1
+    day: int = 1
 
 
 def find_wavpack() -> Optional[str]:
@@ -148,6 +165,7 @@ def inspect_sacd_iso(iso_path: str) -> SacdDiscInfo:
     if not os.path.isfile(iso_path):
         raise FileNotFoundError(f"ISO not found: {iso_path}")
 
+    file_size = os.path.getsize(iso_path)
     with open(iso_path, "rb") as f:
         head = f.read(2 * 1024 * 1024)
         idx = head.find(b"SACDMTOC")
@@ -158,11 +176,15 @@ def inspect_sacd_iso(iso_path: str) -> SacdDiscInfo:
         else:
             raise ValueError("Not a valid SACD ISO (SACDMTOC signature not found at LSN 510).")
 
+        total_sectors = file_size // sec_sz
         mtoc = _read_sectors(f, sec_sz, data_off, 510, 1)
+        sb_ver = f"{mtoc[8]}.{mtoc[9]:02d}"
         acat = mtoc[0x18:0x28].decode("latin-1", errors="replace").strip("\x00 ")
-        yr = struct.unpack(">H", mtoc[0x78:0x7A])[0]
+        g_idx = mtoc[0x2B] if mtoc[0x28] else 0
+        disc_genre = genre_name_from_index(g_idx) if g_idx else ""
+        yr, mo, dy = struct.unpack(">HBB", mtoc[0x78:0x7C])
         m_charset = mtoc[0x8A]
-        a1_1, _a1_2, a2_1, _a2_2 = struct.unpack(">IIII", mtoc[0x40:0x50])
+        a1_1, a1_2, a2_1, a2_2 = struct.unpack(">IIII", mtoc[0x40:0x50])
         a1_sz, a2_sz = struct.unpack(">HH", mtoc[0x54:0x58])
 
         mtext = _read_sectors(f, sec_sz, data_off, 511, 1)
@@ -178,9 +200,11 @@ def inspect_sacd_iso(iso_path: str) -> SacdDiscInfo:
 
         album_title = _mtxt(0x10) or os.path.splitext(os.path.basename(iso_path))[0]
         album_artist = _mtxt(0x12) or "Unknown Artist"
+        publisher = _mtxt(0x14)
+        copyright_str = _mtxt(0x16)
 
         areas: List[SacdAreaInfo] = []
-        for is_mch, start, sz in ((False, a1_1, a1_sz), (True, a2_1, a2_sz)):
+        for is_mch, start, toc2_lsn, sz in ((False, a1_1, a1_2, a1_sz), (True, a2_1, a2_2, a2_sz)):
             if not start or not sz:
                 continue
             toc = _read_sectors(f, sec_sz, data_off, start, sz)
@@ -200,18 +224,30 @@ def inspect_sacd_iso(iso_path: str) -> SacdDiscInfo:
 
             trl1 = toc[1 * 2048 : 2 * 2048]
             trl2 = toc[2 * 2048 : 3 * 2048]
+            igl = toc[3 * 2048 : 5 * 2048] if sz >= 5 else b""
             ttxt = toc[ttxt_off * 2048 :] if (ttxt_off and ttxt_off < sz) else b""
 
             tracks: List[SacdTrackInfo] = []
             for i in range(tcnt):
                 lsn_s = struct.unpack(">I", trl1[0x008 + i * 4 : 0x00C + i * 4])[0]
                 lsn_l = struct.unpack(">I", trl1[0x404 + i * 4 : 0x408 + i * 4])[0]
+                sm, ss, sf, _ = trl2[0x008 + i * 4 : 0x00C + i * 4]
                 dm, ds, df, _ = trl2[0x404 + i * 4 : 0x408 + i * 4]
                 dur = dm * 60 + ds + df / 75.0
+                start_tc = f"{sm:02d}:{ss:02d}:{sf:02d}"
+
+                isrc = ""
+                if igl[:8] == b"SACD_IGL" and 0x008 + (i + 1) * 12 <= len(igl):
+                    raw_isrc = igl[0x008 + i * 12 : 0x008 + (i + 1) * 12]
+                    cand = raw_isrc.decode("ascii", errors="ignore").strip("\x00 ")
+                    if cand and any(c.isalnum() for c in cand):
+                        isrc = cand
 
                 title = f"Track {i + 1:02d}"
                 performer = album_artist
                 composer = ""
+                songwriter = ""
+                arranger = ""
                 if ttxt[:8] == b"SACDTTxt":
                     pos = struct.unpack(">H", ttxt[8 + i * 2 : 10 + i * 2])[0]
                     if pos and pos + 4 < len(ttxt):
@@ -229,8 +265,12 @@ def inspect_sacd_iso(iso_path: str) -> SacdDiscInfo:
                                 title = txt
                             elif itype == 2 and txt:
                                 performer = txt
+                            elif itype == 3 and txt:
+                                songwriter = txt
                             elif itype == 4 and txt:
                                 composer = txt
+                            elif itype == 5 and txt:
+                                arranger = txt
                             cur = end + 1
                             while (cur - pos) % 4 != 0:
                                 cur += 1
@@ -244,8 +284,16 @@ def inspect_sacd_iso(iso_path: str) -> SacdDiscInfo:
                         start_lsn=lsn_s,
                         length_lsn=lsn_l,
                         duration_sec=dur,
+                        songwriter=songwriter,
+                        arranger=arranger,
+                        isrc=isrc,
+                        start_time_str=start_tc,
                     )
                 )
+
+            total_dur = sum(t.duration_sec for t in tracks)
+            total_aud_sec = sum(t.length_lsn for t in tracks) or max(0, tend - tstart + 1)
+            avg_kbps = (total_aud_sec * 2048 * 8) / (total_dur * 1000.0) if total_dur > 0 else 0.0
 
             ch_label = {2: "Stereo 2.0", 4: "Multichannel 4.0", 5: "Multichannel 5.0", 6: "Multichannel 5.1"}.get(
                 ch, f"{ch}-Channel"
@@ -263,6 +311,10 @@ def inspect_sacd_iso(iso_path: str) -> SacdDiscInfo:
                     audio_start_lsn=tstart,
                     audio_end_lsn=tend,
                     tracks=tracks,
+                    toc2_start_lsn=toc2_lsn,
+                    total_duration_sec=total_dur,
+                    total_audio_sectors=total_aud_sec,
+                    avg_bitrate_kbps=avg_kbps,
                 )
             )
 
@@ -275,6 +327,14 @@ def inspect_sacd_iso(iso_path: str) -> SacdDiscInfo:
             catalog=acat,
             year=yr,
             areas=areas,
+            scarletbook_version=sb_ver,
+            file_size=file_size,
+            total_sectors=total_sectors,
+            genre=disc_genre,
+            publisher=publisher,
+            copyright_str=copyright_str,
+            month=mo or 1,
+            day=dy or 1,
         )
 
 
@@ -334,6 +394,9 @@ def _build_id3v2(
     track_num: int,
     total_tracks: int,
     cover_path: Optional[str] = None,
+    songwriter: str = "",
+    arranger: str = "",
+    isrc: str = "",
 ) -> bytes:
     def _frm(fid: str, txt: str) -> bytes:
         if not txt:
@@ -346,6 +409,9 @@ def _build_id3v2(
         + _frm("TPE1", artist)
         + _frm("TALB", album)
         + _frm("TCOM", composer)
+        + _frm("TEXT", songwriter)
+        + _frm("TPE4", arranger)
+        + _frm("TSRC", isrc)
         + (_frm("TYER", str(year)) if year else b"")
         + _frm("TRCK", f"{track_num}/{total_tracks}")
     )
@@ -364,6 +430,19 @@ def _build_id3v2(
     sz = len(body)
     syncsafe = bytes([(sz >> 21) & 0x7F, (sz >> 14) & 0x7F, (sz >> 7) & 0x7F, sz & 0x7F])
     return b"ID3\x03\x00\x00" + syncsafe + body
+
+
+def _build_pcm_af_filter(pcm_gain_db: float = 0.0, pcm_lpf_hz: Optional[int] = None) -> Optional[str]:
+    """Build FFmpeg -af filter chain for DSD->PCM ultrasonic low-pass filtering and gain boost."""
+    filters: List[str] = []
+    if pcm_lpf_hz and pcm_lpf_hz > 0:
+        # Cascaded 2-pole Butterworth low-pass (24 dB/oct) applied at 352.8 kHz prior to resampling
+        hz = int(pcm_lpf_hz)
+        filters.append(f"lowpass=f={hz}:p=2")
+        filters.append(f"lowpass=f={hz}:p=2")
+    if pcm_gain_db and abs(pcm_gain_db) > 1e-6:
+        filters.append(f"volume={pcm_gain_db:g}dB")
+    return ",".join(filters) if filters else None
 
 
 def _append_id3_to_dsf(dsf_path: str, id3_bytes: bytes) -> None:
@@ -451,10 +530,14 @@ def extract_sacd_track(
     fmt: str = "dsf",
     pcm_rate: int = 88200,
     cover_path: Optional[str] = None,
+    pcm_gain_db: float = 0.0,
+    pcm_lpf_hz: Optional[int] = None,
 ) -> str:
     """
     Extract a single track from an SACD ISO.
     fmt: 'dsf', 'dff', 'wv', 'flac', or 'wav'
+    pcm_gain_db: optional gain boost in dB (+0, +3, +6) for FLAC/WAV output
+    pcm_lpf_hz: optional ultrasonic low-pass cutoff in Hz (24000, 30000, 40000, or None) for FLAC/WAV
     Returns the output file path.
     """
     os.makedirs(output_dir, exist_ok=True)
@@ -476,6 +559,9 @@ def extract_sacd_track(
         track_num=track.index,
         total_tracks=len(area.tracks),
         cover_path=resolved_cover,
+        songwriter=track.songwriter,
+        arranger=track.arranger,
+        isrc=track.isrc,
     )
 
     creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -533,6 +619,12 @@ def extract_sacd_track(
                 wv_tags += ["-w", f"Year={disc.year}"]
             if track.composer:
                 wv_tags += ["-w", f"Composer={track.composer}"]
+            if track.songwriter:
+                wv_tags += ["-w", f"Songwriter={track.songwriter}"]
+            if track.arranger:
+                wv_tags += ["-w", f"Arranger={track.arranger}"]
+            if track.isrc:
+                wv_tags += ["-w", f"ISRC={track.isrc}"]
             res = subprocess.run(
                 [wavpack, "-y", "-q"] + wv_tags + [tmp_dsf, "-o", out_path],
                 capture_output=True,
@@ -559,10 +651,19 @@ def extract_sacd_track(
                 meta_args += ["-metadata", f"date={disc.year}"]
             if track.composer:
                 meta_args += ["-metadata", f"composer={track.composer}"]
+            if track.songwriter:
+                meta_args += ["-metadata", f"songwriter={track.songwriter}"]
+            if track.arranger:
+                meta_args += ["-metadata", f"arranger={track.arranger}"]
+            if track.isrc:
+                meta_args += ["-metadata", f"isrc={track.isrc}"]
 
             cmd = [ffmpeg, "-y", "-v", "error", "-i", tmp_dsf]
             if fmt == "flac" and resolved_cover:
                 cmd += ["-i", resolved_cover, "-map", "0:a", "-map", "1:v", "-c:v", "copy", "-disposition:v", "attached_pic"]
+            af_chain = _build_pcm_af_filter(pcm_gain_db=pcm_gain_db, pcm_lpf_hz=pcm_lpf_hz)
+            if af_chain:
+                cmd += ["-af", af_chain]
             cmd += ["-ar", str(pcm_rate)] + codec_args + meta_args + [out_path]
             res = subprocess.run(cmd, capture_output=True, text=True, creationflags=creation_flags)
             if res.returncode != 0 or not os.path.isfile(out_path):
@@ -588,8 +689,10 @@ def extract_sacd_tracks(
     progress_cb=None,
     cancel_event=None,
     cover_path: Optional[str] = None,
+    pcm_gain_db: float = 0.0,
+    pcm_lpf_hz: Optional[int] = None,
 ) -> List[str]:
-    """Extract multiple tracks with optional cover art embedding, CUE sheet generation, and cancellation."""
+    """Extract multiple tracks with optional cover art embedding, CUE sheet generation, PCM gain/LPF, and cancellation."""
     os.makedirs(output_dir, exist_ok=True)
     resolved_cover = cover_path if (cover_path and os.path.isfile(cover_path)) else find_cover_art_near(disc.iso_path)
     out_files: List[str] = []
@@ -601,9 +704,26 @@ def extract_sacd_tracks(
             raise ExtractCancelledError("Extraction cancelled by user.")
         if progress_cb:
             progress_cb(idx, total, f"Extracting {idx + 1}/{total}: {trk.title} -> .{fmt}")
-        out_p = extract_sacd_track(disc, area, trk, output_dir, fmt=fmt, pcm_rate=pcm_rate, cover_path=resolved_cover)
+        out_p = extract_sacd_track(
+            disc,
+            area,
+            trk,
+            output_dir,
+            fmt=fmt,
+            pcm_rate=pcm_rate,
+            cover_path=resolved_cover,
+            pcm_gain_db=pcm_gain_db,
+            pcm_lpf_hz=pcm_lpf_hz,
+        )
         out_files.append(out_p)
-        cue_entries.append((os.path.basename(out_p), trk.index, trk.title, trk.performer or disc.album_artist))
+        cue_entries.append((
+            os.path.basename(out_p),
+            trk.index,
+            trk.title,
+            trk.performer or disc.album_artist,
+            trk.isrc,
+            trk.songwriter,
+        ))
 
     if resolved_cover:
         ext_img = os.path.splitext(resolved_cover)[1].lower()
@@ -622,8 +742,331 @@ def extract_sacd_tracks(
             album_artist=disc.album_artist,
             year=disc.year,
             track_files=cue_entries,
+            genre=disc.genre,
         )
 
     if progress_cb:
         progress_cb(total, total, f"Extracted {len(out_files)} track(s).")
     return out_files
+
+
+# =============================================================================
+# ISO INTEGRITY VERIFIER & INFO.TXT REPORT GENERATOR
+# =============================================================================
+
+@dataclass
+class SacdVerifyTrackResult:
+    index: int
+    title: str
+    sectors_checked: int
+    frames_checked: int
+    avg_bitrate_kbps: float
+    errors: List[str] = field(default_factory=list)
+    warnings: List[str] = field(default_factory=list)
+
+
+@dataclass
+class SacdVerifyAreaResult:
+    area_name: str
+    is_dst: bool
+    toc2_ok: bool
+    sectors_checked: int
+    frames_checked: int
+    tracks: List[SacdVerifyTrackResult] = field(default_factory=list)
+    errors: List[str] = field(default_factory=list)
+    warnings: List[str] = field(default_factory=list)
+
+
+@dataclass
+class SacdVerifyReport:
+    iso_path: str
+    passed: bool
+    mtoc_copies_ok: bool
+    sectors_checked: int
+    frames_checked: int
+    areas: List[SacdVerifyAreaResult] = field(default_factory=list)
+    errors: List[str] = field(default_factory=list)
+    warnings: List[str] = field(default_factory=list)
+
+
+def verify_sacd_iso(
+    disc: SacdDiscInfo,
+    progress_cb=None,
+    cancel_event=None,
+) -> SacdVerifyReport:
+    """
+    Verify sector and frame integrity across all areas and tracks of an SACD ISO.
+    Checks Master TOC backups, Area TOC backups, sector bounds, packet framing,
+    DST/DSD consistency, and expected frame sizes/counts.
+    """
+    all_errors: List[str] = []
+    all_warnings: List[str] = []
+    area_results: List[SacdVerifyAreaResult] = []
+    total_sectors_checked = 0
+    total_frames_checked = 0
+    mtoc_copies_ok = True
+
+    total_tracks = sum(len(a.tracks) for a in disc.areas) or 1
+    done_tracks = 0
+
+    with open(disc.iso_path, "rb") as f:
+        # 1. Verify Master TOC primary and backup copies at LSN 510, 520, 530
+        mtoc0 = _read_sectors(f, disc.sector_size, disc.data_offset, 510, 1)
+        for backup_lsn in (520, 530):
+            mb = _read_sectors(f, disc.sector_size, disc.data_offset, backup_lsn, 1)
+            if mb != mtoc0:
+                mtoc_copies_ok = False
+                all_warnings.append(f"Master TOC backup at LSN {backup_lsn} differs from primary LSN 510.")
+
+        # 2. Verify each area & track
+        for area in disc.areas:
+            a_errors: List[str] = []
+            a_warnings: List[str] = []
+            a_sec_checked = 0
+            a_frm_checked = 0
+            track_results: List[SacdVerifyTrackResult] = []
+
+            toc1 = _read_sectors(f, disc.sector_size, disc.data_offset, area.toc_start_lsn, area.toc_sectors)
+            toc2_ok = True
+            if area.toc2_start_lsn:
+                toc2 = _read_sectors(f, disc.sector_size, disc.data_offset, area.toc2_start_lsn, area.toc_sectors)
+                if toc2 != toc1:
+                    toc2_ok = False
+                    a_warnings.append(f"{area.name}: Area TOC-2 (LSN {area.toc2_start_lsn}) differs from TOC-1.")
+
+            expected_plain_frame_bytes = 4704 * area.channels
+
+            for trk in area.tracks:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ExtractCancelledError("Verification cancelled by user.")
+                if progress_cb:
+                    progress_cb(done_tracks, total_tracks, f"Verifying {area.name} track {trk.index}/{len(area.tracks)}: {trk.title}")
+
+                t_errors: List[str] = []
+                t_warnings: List[str] = []
+                t_sec = 0
+                t_frames = 0
+                cur = bytearray()
+                started = False
+
+                if trk.length_lsn <= 0:
+                    t_errors.append("Track has zero length_lsn in SACDTRL1.")
+                elif trk.start_lsn + trk.length_lsn > disc.total_sectors:
+                    t_errors.append(
+                        f"Track LSN range ({trk.start_lsn}..{trk.start_lsn + trk.length_lsn - 1}) "
+                        f"exceeds ISO total sectors ({disc.total_sectors})."
+                    )
+
+                for i in range(trk.length_lsn):
+                    if cancel_event is not None and (i & 255) == 0 and cancel_event.is_set():
+                        raise ExtractCancelledError("Verification cancelled by user.")
+                    sec = _read_sectors(f, disc.sector_size, disc.data_offset, trk.start_lsn + i, 1)
+                    if len(sec) < 2048:
+                        t_errors.append(f"Truncated sector at LSN {trk.start_lsn + i}.")
+                        break
+                    t_sec += 1
+                    hdr = sec[0]
+                    p_cnt = (hdr >> 5) & 7
+                    f_cnt = (hdr >> 2) & 7
+                    dst = bool(hdr & 1)
+
+                    if dst != area.is_dst and len(t_errors) < 5:
+                        t_errors.append(
+                            f"LSN {trk.start_lsn + i}: DST flag mismatch (sector dst={int(dst)}, area dst={int(area.is_dst)})."
+                        )
+
+                    pos = 1
+                    pkts = []
+                    for _ in range(p_cnt):
+                        w = struct.unpack(">H", sec[pos : pos + 2])[0]
+                        pos += 2
+                        pkts.append(((w >> 15) & 1, (w >> 11) & 7, w & 0x7FF))
+                    pos += f_cnt * (4 if dst else 3)
+
+                    for fstart, dtype, plen in pkts:
+                        if pos + plen > 2048:
+                            if len(t_errors) < 5:
+                                t_errors.append(f"LSN {trk.start_lsn + i}: packet payload overflows 2048B sector.")
+                            break
+                        chunk = sec[pos : pos + plen]
+                        pos += plen
+                        if dtype != 2:
+                            continue
+                        if fstart:
+                            if started and cur:
+                                t_frames += 1
+                                if not area.is_dst and len(cur) != expected_plain_frame_bytes and len(t_errors) < 5:
+                                    t_errors.append(
+                                        f"Frame #{t_frames} size {len(cur)}B != expected {expected_plain_frame_bytes}B."
+                                    )
+                            cur = bytearray(chunk)
+                            started = True
+                        elif started:
+                            cur.extend(chunk)
+
+                if started and cur:
+                    t_frames += 1
+                    if not area.is_dst and len(cur) != expected_plain_frame_bytes and len(t_errors) < 5:
+                        t_errors.append(
+                            f"Final frame #{t_frames} size {len(cur)}B != expected {expected_plain_frame_bytes}B."
+                        )
+
+                if t_frames == 0:
+                    t_errors.append("No audio frames reassembled for track.")
+                elif trk.duration_sec > 0:
+                    expected_frames = int(round(trk.duration_sec * 75.0))
+                    if abs(t_frames - expected_frames) > 15:
+                        t_warnings.append(
+                            f"Frame count {t_frames} differs from TOC duration (~{expected_frames} frames)."
+                        )
+
+                trk_kbps = (t_sec * 2048 * 8) / (trk.duration_sec * 1000.0) if trk.duration_sec > 0 else 0.0
+                track_results.append(
+                    SacdVerifyTrackResult(
+                        index=trk.index,
+                        title=trk.title,
+                        sectors_checked=t_sec,
+                        frames_checked=t_frames,
+                        avg_bitrate_kbps=trk_kbps,
+                        errors=t_errors,
+                        warnings=t_warnings,
+                    )
+                )
+                a_sec_checked += t_sec
+                a_frm_checked += t_frames
+                for e in t_errors:
+                    a_errors.append(f"{area.name} Track {trk.index:02d} ({trk.title}): {e}")
+                for w in t_warnings:
+                    a_warnings.append(f"{area.name} Track {trk.index:02d} ({trk.title}): {w}")
+                done_tracks += 1
+
+            total_sectors_checked += a_sec_checked
+            total_frames_checked += a_frm_checked
+            all_errors.extend(a_errors)
+            all_warnings.extend(a_warnings)
+            area_results.append(
+                SacdVerifyAreaResult(
+                    area_name=area.name,
+                    is_dst=area.is_dst,
+                    toc2_ok=toc2_ok,
+                    sectors_checked=a_sec_checked,
+                    frames_checked=a_frm_checked,
+                    tracks=track_results,
+                    errors=a_errors,
+                    warnings=a_warnings,
+                )
+            )
+
+    if progress_cb:
+        progress_cb(total_tracks, total_tracks, "Verification complete.")
+
+    return SacdVerifyReport(
+        iso_path=disc.iso_path,
+        passed=(len(all_errors) == 0),
+        mtoc_copies_ok=mtoc_copies_ok,
+        sectors_checked=total_sectors_checked,
+        frames_checked=total_frames_checked,
+        areas=area_results,
+        errors=all_errors,
+        warnings=all_warnings,
+    )
+
+
+def _fmt_dur_hms(seconds: float) -> str:
+    total = int(round(seconds))
+    m, s = divmod(total, 60)
+    return f"{m:02d}:{s:02d}"
+
+
+def format_iso_info_report(disc: SacdDiscInfo, verify_report: Optional[SacdVerifyReport] = None) -> str:
+    """Generate a detailed archival info.txt report for an SACD ISO."""
+    sz_mb = disc.file_size / (1024 * 1024) if disc.file_size else 0.0
+    lines = [
+        "================================================================================",
+        "SACD Studio — SACD ISO Inspection Report",
+        "================================================================================",
+        f"File:                {os.path.basename(disc.iso_path)}",
+        f"Path:                {disc.iso_path}",
+        f"File Size:           {disc.file_size:,} bytes ({sz_mb:.2f} MB)",
+        f"Scarlet Book Ver:    {disc.scarletbook_version}",
+        f"Sector Layout:       {disc.sector_size} bytes/sector (payload offset +{disc.data_offset}B)",
+        f"Total Sectors:       {disc.total_sectors:,}",
+        "",
+        "--- Disc Metadata ---",
+        f"Album Title:         {disc.album_title}",
+        f"Album Artist:        {disc.album_artist}",
+        f"Catalog Number:      {disc.catalog or '—'}",
+        f"Release Date:        {disc.year:04d}-{disc.month:02d}-{disc.day:02d}" if disc.year else "Release Date:        —",
+        f"Genre:               {disc.genre or '—'}",
+        f"Publisher:           {disc.publisher or '—'}",
+        f"Copyright:           {disc.copyright_str or '—'}",
+        f"Audio Areas:         {len(disc.areas)}",
+    ]
+
+    for a_idx, area in enumerate(disc.areas, start=1):
+        codec = "DST (Lossless Compressed)" if area.is_dst else "Plain DSD64 (Uncompressed)"
+        ff_str = {0: "Flexible / DST (0)", 2: "DSD 3-in-14 (2)"}.get(area.frame_format, str(area.frame_format))
+        lines += [
+            "",
+            f"================================================================================",
+            f"Area {a_idx}: {area.name} ({'MULCHTOC' if area.is_multichannel else 'TWOCHTOC'})",
+            f"================================================================================",
+            f"Channels:            {area.channels} ch @ {area.sample_rate:,} Hz (DSD64)",
+            f"Encoding:            {codec}",
+            f"Frame Format:        {ff_str}",
+            f"Average Bitrate:     {area.avg_bitrate_kbps:,.1f} kbps ({area.avg_bitrate_kbps / 1000.0:.2f} Mbps)",
+            f"Total Duration:      {_fmt_dur_hms(area.total_duration_sec)}",
+            f"Area TOC-1 LSN:      {area.toc_start_lsn} ({area.toc_sectors} sectors)",
+            f"Area TOC-2 LSN:      {area.toc2_start_lsn or '—'}",
+            f"Audio LSN Range:     {area.audio_start_lsn:,} .. {area.audio_end_lsn:,} ({area.total_audio_sectors:,} sectors)",
+            "",
+            "  #  | Start    | Length | Start LSN  | Sectors  | ISRC         | Title / Credits",
+            "-----+----------+--------+------------+----------+--------------+------------------------------",
+        ]
+        for trk in area.tracks:
+            end_lsn = trk.start_lsn + trk.length_lsn - 1
+            isrc_s = trk.isrc or "—"
+            credits = [trk.title]
+            if trk.performer and trk.performer != disc.album_artist:
+                credits.append(f"Perf: {trk.performer}")
+            if trk.composer:
+                credits.append(f"Comp: {trk.composer}")
+            if trk.songwriter:
+                credits.append(f"Songwriter: {trk.songwriter}")
+            if trk.arranger:
+                credits.append(f"Arr: {trk.arranger}")
+            lines.append(
+                f"  {trk.index:02d} | {trk.start_time_str or '00:00:00':8s} | {_fmt_dur_hms(trk.duration_sec):6s} "
+                f"| {trk.start_lsn:10,d} | {trk.length_lsn:8,d} | {isrc_s:12s} | {'  |  '.join(credits)}"
+            )
+
+    if verify_report is not None:
+        status_txt = "PASSED (0 errors)" if verify_report.passed else f"FAILED ({len(verify_report.errors)} error(s))"
+        lines += [
+            "",
+            "================================================================================",
+            "Integrity Verification Summary",
+            "================================================================================",
+            f"Result:              {status_txt}",
+            f"Master TOC Backups:  {'OK' if verify_report.mtoc_copies_ok else 'WARNING (mismatch)'}",
+            f"Sectors Verified:    {verify_report.sectors_checked:,}",
+            f"Frames Reassembled:  {verify_report.frames_checked:,}",
+        ]
+        for ar in verify_report.areas:
+            lines.append(
+                f"  - {ar.area_name}: {ar.sectors_checked:,} sectors, {ar.frames_checked:,} frames, "
+                f"TOC-2={'OK' if ar.toc2_ok else 'MISMATCH'}, errors={len(ar.errors)}, warnings={len(ar.warnings)}"
+            )
+        if verify_report.errors:
+            lines.append("")
+            lines.append("Errors:")
+            for e in verify_report.errors:
+                lines.append(f"  [ERROR] {e}")
+        if verify_report.warnings:
+            lines.append("")
+            lines.append("Warnings:")
+            for w in verify_report.warnings:
+                lines.append(f"  [WARN]  {w}")
+
+    lines.append("")
+    return "\n".join(lines)

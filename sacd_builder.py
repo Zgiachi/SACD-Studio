@@ -98,6 +98,40 @@ def _genre_index(name: str) -> int:
     return 0
 
 
+_GENRE_INDEX_TO_NAME = {
+    0: "Not Specified",
+    2: "Adult Contemporary",
+    3: "Alternative Rock",
+    4: "Children",
+    5: "Classical",
+    6: "Christian",
+    7: "Country",
+    8: "Dance",
+    9: "Easy Listening",
+    11: "Folk",
+    12: "Gospel",
+    13: "Hip Hop",
+    14: "Jazz",
+    15: "Latin",
+    16: "Musical",
+    17: "New Age",
+    18: "Opera",
+    20: "Pop Music",
+    21: "Rap",
+    22: "Reggae",
+    23: "Rock Music",
+    24: "Rhythm & Blues",
+    25: "Sound Effects",
+    26: "Spoken Word",
+    28: "Blues",
+    29: "Electronic",
+}
+
+
+def genre_name_from_index(idx: int) -> str:
+    return _GENRE_INDEX_TO_NAME.get(idx, f"Genre #{idx}" if idx else "Not Specified")
+
+
 def _frames_to_msf(frames: int) -> Tuple[int, int, int]:
     f = frames % 75
     total_sec = frames // 75
@@ -245,13 +279,9 @@ def _dst_frame_extra_byte(sector_count: int, channels: int) -> int:
     return (sc << 2) | (ch2 << 1) | ch3
 
 
-def _pack_track_dst(track: DsdTrack, start_frame_idx: int) -> Tuple[bytes, int]:
-    """Encode a DsdTrack with DST (cladst) and pack variable-length DST frames into 2048-byte sectors."""
-    dst_frames = encode_track_to_dst(track)
+def _pack_dst_frames(dst_frames: List[bytes], channels: int, start_frame_idx: int) -> Tuple[bytes, int]:
+    """Pack a list of raw variable-length DST frames into 2048-byte SACD audio sectors."""
     frame_count = len(dst_frames)
-    channels = track.channels
-
-    # Each sector descriptor: {"packets": [(fstart, bytes)], "frames": [(m,s,f)], "frame_indices": [fi]}
     sectors = []
     frame_start_sec = [0] * frame_count
     frame_end_sec = [0] * frame_count
@@ -309,6 +339,12 @@ def _pack_track_dst(track: DsdTrack, start_frame_idx: int) -> Tuple[bytes, int]:
         out.extend(_make_audio_sector(pkts, tcs, dst_encoded=True, frame_extra_bytes=extras))
 
     return bytes(out), frame_count
+
+
+def _pack_track_dst(track: DsdTrack, start_frame_idx: int) -> Tuple[bytes, int]:
+    """Encode a DsdTrack with DST (cladst) and pack variable-length DST frames into 2048-byte sectors."""
+    dst_frames = encode_track_to_dst(track)
+    return _pack_dst_frames(dst_frames, track.channels, start_frame_idx)
 
 
 def _interleave_frame(track: DsdTrack, frame_idx: int) -> bytes:
@@ -396,8 +432,12 @@ def _build_area_toc(
         performer = trk.artist or album_artist
         if performer:
             items.append((0x02, performer))
+        if trk.songwriter:
+            items.append((0x03, trk.songwriter))
         if trk.composer:
             items.append((0x04, trk.composer))
+        if trk.arranger:
+            items.append((0x05, trk.arranger))
         entry = bytearray([len(items), 0, 0, 0])
         for itype, text in items:
             text_b = text.encode("utf-8", errors="replace")
@@ -453,9 +493,17 @@ def _build_area_toc(
         toc[trl2 + 0x404 + i * 4 : trl2 + 0x408 + i * 4] = bytes([dm, ds, df, 0])
         cur_frame += fcnt
 
-    # Sector +3..+4: SACD_IGL
+    # Sector +3..+4: SACD_IGL (ISRC at +0x008, 12 bytes/track; track genre at +0xC00, 4 bytes/track)
     igl = 3 * SECTOR_SIZE
     toc[igl : igl + 8] = b"SACD_IGL"
+    for i, trk in enumerate(tracks[:255]):
+        isrc_clean = "".join(ch for ch in (trk.isrc or "").upper() if ch.isalnum())[:12]
+        if isrc_clean:
+            isrc_b = isrc_clean.encode("ascii", errors="replace").ljust(12, b" ")
+            toc[igl + 0x008 + i * 12 : igl + 0x008 + (i + 1) * 12] = isrc_b
+        g_idx = _genre_index(trk.genre)
+        if g_idx:
+            toc[igl + 0xC00 + i * 4 : igl + 0xC00 + (i + 1) * 4] = bytes([1, 0, 0, g_idx])
 
     # Sector +5..: SACDTTxt
     ttxt = 5 * SECTOR_SIZE
@@ -514,6 +562,10 @@ def _prepare_area(
             active_trk.title = trk.title
             active_trk.artist = trk.artist
             active_trk.composer = trk.composer
+            active_trk.songwriter = trk.songwriter
+            active_trk.arranger = trk.arranger
+            active_trk.isrc = trk.isrc
+            active_trk.genre = trk.genre
         if cancel_event is not None and cancel_event.is_set():
             raise BuildCancelledError("Build cancelled by user.")
         if use_dst:

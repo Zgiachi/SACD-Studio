@@ -1,0 +1,46 @@
+name: Build Portable Windows EXE
+
+on:
+  push:
+    branches:
+      - "v1.10"
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies & PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Compile portable SACD Studio.exe
+        run: |
+          pyinstaller --noconfirm --clean --onefile --windowed `
+            --name "SACD Studio" `
+            --icon icon.ico `
+            --add-data "icon.ico;." `
+            --add-data "bin;bin" `
+            --collect-all customtkinter `
+            gui.py
+
+      - name: Verify executable exists
+        shell: pwsh
+        run: |
+          Get-Item "dist\SACD Studio.exe" | Format-List Name, Length
+
+      - name: Upload portable EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SACD-Studio-v1.10-Windows-Portable
+          path: dist/SACD Studio.exe
+          if-no-files-found: error
