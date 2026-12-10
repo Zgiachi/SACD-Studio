@@ -590,7 +590,7 @@ def test_8_quick_audition_player(iso_path: str):
 
 def test_9_tools_manager_and_settings(tmp: Path):
     print("[9/12] Testing tools_manager diagnostics, version comparison, and settings.json isolation...")
-    assert APP_VERSION == "1.20"
+    assert _parse_ver_tuple(APP_VERSION) >= (1, 20, 0), f"Unexpected APP_VERSION: {APP_VERSION}"
     assert _parse_ver_tuple("v1.2.1") > _parse_ver_tuple("1.2.0")
     status = check_tools_status()
     names = {item["name"]: item for item in status}
@@ -626,7 +626,7 @@ def test_10_cli_end_to_end(tmp: Path, iso_2064_path: str):
         return res.stdout
 
     out_tools = _run_cli("check-tools")
-    assert "SACD Studio v1.20" in out_tools
+    assert f"SACD Studio v{APP_VERSION}" in out_tools
 
     cli_wav = str(tmp / "cli_tone.wav")
     _write_stereo_wav(cli_wav, 88200, 1000.0, 0.5, amp=0.5)
@@ -669,7 +669,7 @@ def test_11_report_formatter(iso_path: str):
     lmap = {(0, trk.index): li for trk, li in zip(area.tracks, stats)}
     rep = verify_sacd_iso(disc)
     txt = format_iso_info_report(disc, verify_report=rep, loudness_results=lmap)
-    assert "Loudness / True-Peak / ReplayGain" in txt and "PreGap:" in txt and "PASSED" in txt
+    assert "Loudness / True-Peak" in txt and "ReplayGain" in txt and "PreGap:" in txt and "PASSED" in txt
     print("  PASS: Report formatter output verified.")
 
 

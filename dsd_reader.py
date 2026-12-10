@@ -11,15 +11,17 @@ import re
 import struct
 import subprocess
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
 from cue_utils import parse_cue_sheet
-from tools_manager import find_sdm_library, find_tool_binary
+from tools_manager import find_sdm_library, find_tool_binary, get_parallel_workers
 
 _SUPPORTED_DSD_RATES = (2822400, 5644800, 11289600, 22579200)  # DSD64, DSD128, DSD256, DSD512
+_BIT_REV = bytes(int(f"{b:08b}"[::-1], 2) for b in range(256))
 
 SDM_ORDER_MAP = {
     "5th": 0,
@@ -35,6 +37,12 @@ SDM_ORDER_MAP = {
     "7th-order": 2,
     "7th-order crfb": 2,
     "7th-order mastering": 2,
+    "8th": 3,
+    "8th_clans": 3,
+    "8th-clans": 3,
+    "8th-order": 3,
+    "8th-order clans": 3,
+    "clans": 3,
 }
 
 SDM_DITHER_MAP = {
@@ -52,6 +60,69 @@ DSD_PRESETS = {
     "archival": {"half_taps": 32, "window": "kaiser", "beta": 12.0, "soxr_prec": 33, "aresample_taps": 128},
 }
 
+BUILTIN_SDM_PROFILES: Dict[str, dict] = {
+    "5th CRFB": {
+        "name": "5th CRFB",
+        "order": 5,
+        "c": [0.000816, 0.00912, 0.0558, 0.218, 0.595],
+        "g": [0.00066, 0.00215],
+        "clamp": 4.0,
+    },
+    "5th Gentle": {
+        "name": "5th Gentle",
+        "order": 5,
+        "c": [0.0001940, 0.0030694, 0.0241873, 0.1319137, 0.4682345],
+        "g": [0.0005464, 0.0018845],
+        "clamp": 3.5,
+    },
+    "7th Mastering": {
+        "name": "7th Mastering",
+        "order": 7,
+        "c": [0.00000281, 0.00006558, 0.00083172, 0.00674954, 0.04109238, 0.17595635, 0.53399579],
+        "g": [0.00022916, 0.00114501, 0.00218555],
+        "clamp": 3.5,
+    },
+    "8th CLANS": {
+        "name": "8th CLANS",
+        "order": 8,
+        "c": [
+            1.2960354127e-07, 4.3078234562e-06, 6.9114541284e-05, 7.9112636767e-04,
+            6.2300438250e-03, 3.8355601561e-02, 1.6841480516e-01, 5.2421497682e-01,
+        ],
+        "g": [7.1562781618e-05, 5.1558977102e-04, 1.2685764898e-03, 1.9425968174e-03],
+        "clamp": 3.5,
+    },
+}
+
+
+def load_sdm_profile(json_path: str) -> dict:
+    with open(json_path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    order = int(data["order"])
+    if not (3 <= order <= 8):
+        raise ValueError(f"Custom SDM order must be 3..8, got {order}.")
+    c = [float(v) for v in data["c"]]
+    g = [float(v) for v in data.get("g", [])]
+    if len(c) != order:
+        raise ValueError(f"Expected {order} 'c' coefficients, got {len(c)}.")
+    expected_g = order // 2
+    if len(g) < expected_g:
+        g = g + [0.0] * (expected_g - len(g))
+    return {
+        "name": str(data.get("name") or os.path.splitext(os.path.basename(json_path))[0]),
+        "order": order,
+        "c": c,
+        "g": g[:expected_g],
+        "clamp": float(data.get("clamp", 3.5)),
+    }
+
+
+def save_sdm_profile(profile: dict, json_path: str) -> str:
+    os.makedirs(os.path.dirname(os.path.abspath(json_path)), exist_ok=True)
+    with open(json_path, "w", encoding="utf-8") as f:
+        json.dump(profile, f, indent=2)
+    return json_path
+
 
 class _Sdm5State(ctypes.Structure):
     _fields_ = [
@@ -66,7 +137,7 @@ class _Sdm5State(ctypes.Structure):
 
 class _SdmStateEx(ctypes.Structure):
     _fields_ = [
-        ("s", ctypes.c_double * 8),
+        ("s", ctypes.c_double * 10),
         ("prev_dither", ctypes.c_double),
         ("rng", ctypes.c_uint32),
     ]
@@ -74,11 +145,13 @@ class _SdmStateEx(ctypes.Structure):
 
 _SDM5_DLL = None
 _SDM_HAS_EX = False
+_SDM_HAS_CUSTOM = False
+_SDM_HAS_EDC = False
 _FFMPEG_SOXR_CACHE: Optional[bool] = None
 
 
 def _load_sdm5_dll():
-    global _SDM5_DLL, _SDM_HAS_EX
+    global _SDM5_DLL, _SDM_HAS_EX, _SDM_HAS_CUSTOM, _SDM_HAS_EDC
     if _SDM5_DLL is not None:
         return _SDM5_DLL
     candidates: List[str] = []
@@ -110,6 +183,25 @@ def _load_sdm5_dll():
                     ctypes.c_int,
                 ]
                 _SDM_HAS_EX = True
+            if hasattr(dll, "sdm_modulate_custom"):
+                dll.sdm_modulate_custom.argtypes = [
+                    ctypes.POINTER(_SdmStateEx),
+                    ctypes.POINTER(ctypes.c_double),
+                    ctypes.POINTER(ctypes.c_uint8),
+                    ctypes.c_size_t,
+                    ctypes.c_int,
+                    ctypes.POINTER(ctypes.c_double),
+                    ctypes.POINTER(ctypes.c_double),
+                    ctypes.c_double,
+                    ctypes.c_int,
+                ]
+                _SDM_HAS_CUSTOM = True
+            if hasattr(dll, "dvd_edc_verify_buffer") and hasattr(dll, "dvd_edc_sector"):
+                dll.dvd_edc_sector.restype = ctypes.c_uint32
+                dll.dvd_edc_sector.argtypes = [ctypes.POINTER(ctypes.c_uint8)]
+                dll.dvd_edc_verify_buffer.restype = ctypes.c_size_t
+                dll.dvd_edc_verify_buffer.argtypes = [ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t]
+                _SDM_HAS_EDC = True
             _SDM5_DLL = dll
             return dll
     return None
@@ -165,6 +257,12 @@ class DsdTrack:
     start_sec: float = 0.0
     end_sec: Optional[float] = None
     pregap_sec: float = 0.0
+    iso_source_path: str = ""
+    iso_area_index: int = 0
+    iso_track_index: int = 0
+    iso_start_lsn: int = 0
+    iso_length_lsn: int = 0
+    iso_is_dst: bool = False
 
     @property
     def duration_seconds(self) -> float:
@@ -790,8 +888,12 @@ def load_pcm_float32(
     start_sec: float = 0.0,
     end_sec: Optional[float] = None,
     dsd_preset: str = "balanced",
+    downmix_stereo: bool = False,
+    dc_block: bool = False,
+    phase_invert: bool = False,
+    channel_map: str = "default",
 ) -> np.ndarray:
-    """Decode any audio file (.flac/.wav/high-DSD) to 352.8 kHz float32 (N, channels) using preset resampler."""
+    """Decode any audio file (.flac/.wav/.aiff/.m4a/high-DSD) to 352.8 kHz float32 `(N, ch)`."""
     ffmpeg = _find_ffmpeg_tool("ffmpeg")
     preset_key = (dsd_preset or "balanced").strip().lower()
     preset = DSD_PRESETS.get(preset_key, DSD_PRESETS["balanced"])
@@ -804,12 +906,15 @@ def load_pcm_float32(
         cmd += ["-to", f"{end_sec:.6f}"]
     cmd += ["-i", path]
 
+    af_steps: List[str] = []
+    if dc_block:
+        af_steps.append("highpass=f=4:p=1")
     if _ffmpeg_has_soxr(ffmpeg):
-        af_res = f"aresample=resampler=soxr:precision={preset['soxr_prec']}:osr=352800"
+        af_steps.append(f"aresample=resampler=soxr:precision={preset['soxr_prec']}:osr=352800")
     else:
-        af_res = f"aresample=filter_size={preset['aresample_taps']}:phase_shift=10:cutoff=0.95:osr=352800"
+        af_steps.append(f"aresample=filter_size={preset['aresample_taps']}:phase_shift=10:cutoff=0.95:osr=352800")
 
-    cmd += ["-af", af_res, "-ac", str(channels), "-ar", "352800", "-f", "f32le", "pipe:1"]
+    cmd += ["-af", ",".join(af_steps), "-ac", str(channels), "-ar", "352800", "-f", "f32le", "pipe:1"]
 
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=creation_flags)
     raw_f32, stderr_b = proc.communicate()
@@ -820,7 +925,36 @@ def load_pcm_float32(
     n_frames = len(samples) // channels
     if n_frames == 0:
         raise ValueError(f"Decoded 0 audio samples from '{os.path.basename(path)}'.")
-    return samples[: n_frames * channels].reshape(n_frames, channels)
+    arr = samples[: n_frames * channels].reshape(n_frames, channels).copy()
+
+    cmap = (channel_map or "default").strip().lower()
+    if cmap == "swap_lr" and channels >= 2:
+        order_idx = list(range(channels))
+        order_idx[0], order_idx[1] = 1, 0
+        arr = arr[:, order_idx]
+    elif cmap in ("itu_to_smpte", "smpte_to_itu") and channels == 6:
+        arr = arr[:, [0, 1, 4, 5, 2, 3]]
+
+    if downmix_stereo and channels > 2:
+        if channels >= 6:
+            fl = 0.5000 * arr[:, 0] + 0.353553 * arr[:, 2] + 0.353553 * arr[:, 4]
+            fr = 0.5000 * arr[:, 1] + 0.353553 * arr[:, 2] + 0.353553 * arr[:, 5]
+            arr = np.column_stack([fl, fr]).astype(np.float32)
+        elif channels == 5:
+            fl = 0.5000 * arr[:, 0] + 0.353553 * arr[:, 2] + 0.353553 * arr[:, 3]
+            fr = 0.5000 * arr[:, 1] + 0.353553 * arr[:, 2] + 0.353553 * arr[:, 4]
+            arr = np.column_stack([fl, fr]).astype(np.float32)
+        elif channels == 4:
+            fl = 0.5858 * arr[:, 0] + 0.4142 * arr[:, 2]
+            fr = 0.5858 * arr[:, 1] + 0.4142 * arr[:, 3]
+            arr = np.column_stack([fl, fr]).astype(np.float32)
+        else:
+            arr = arr[:, :2].copy()
+
+    if phase_invert:
+        arr = -arr
+
+    return arr
 
 
 def modulate_pcm_to_dsd(
@@ -829,21 +963,37 @@ def modulate_pcm_to_dsd(
     sdm_dither: str = "tpdf",
     dsd_preset: str = "balanced",
     sdm_states: Optional[list] = None,
+    custom_profile: Optional[dict] = None,
+    workers: int = 0,
 ) -> Tuple[List[bytes], list]:
     """
     8x polyphase FIR upsample (352.8 kHz -> 2.8224 MHz) and sigma-delta modulate
     float32 PCM array `(n_frames, channels)` into MSB-first planar DSD bytes.
-    Optionally carries `sdm_states` continuously across consecutive tracks.
+    Supports multi-core parallel channel modulation (GIL-released C DLL), custom CRFB
+    profiles (`custom_profile`), and continuous state across tracks (`sdm_states`).
     """
     n_frames, ch = samples.shape
     preset = DSD_PRESETS.get((dsd_preset or "balanced").strip().lower(), DSD_PRESETS["balanced"])
     order_mode = SDM_ORDER_MAP.get((sdm_order or "5th").strip().lower(), 0)
     dither_mode = SDM_DITHER_MAP.get((sdm_dither or "tpdf").strip().lower(), 0)
 
-    channel_data: List[bytes] = []
-    chunk_pcm = 352800  # 1-second chunks to keep RAM usage low
+    chunk_pcm = 352800
     sdm5 = _load_sdm5_dll()
-    rng = np.random.default_rng(42)
+    use_custom = bool(custom_profile is not None and sdm5 is not None and _SDM_HAS_CUSTOM)
+
+    c_arr = None
+    g_arr = None
+    c_order = 5
+    c_clamp = 3.5
+    if use_custom:
+        c_order = int(custom_profile["order"])
+        c_clamp = float(custom_profile.get("clamp", 3.5))
+        c_list = [float(v) for v in custom_profile["c"][:c_order]]
+        g_list = [float(v) for v in custom_profile.get("g", [])[: c_order // 2]]
+        if not g_list:
+            g_list = [0.0]
+        c_arr = (ctypes.c_double * c_order)(*c_list)
+        g_arr = (ctypes.c_double * len(g_list))(*g_list)
 
     if sdm_states is None or len(sdm_states) != ch:
         if sdm5 is not None and _SDM_HAS_EX:
@@ -861,10 +1011,34 @@ def modulate_pcm_to_dsd(
         else:
             sdm_states = [0.0] * ch
 
-    for c in range(ch):
+    def _run_channel(c: int) -> bytes:
         ch_sig = samples[:, c]
         out_buf = bytearray()
-        if sdm5 is not None and _SDM_HAS_EX:
+        if use_custom:
+            st = sdm_states[c]
+            for start in range(0, n_frames, chunk_pcm):
+                seg = ch_sig[start : start + chunk_pcm]
+                up = np.ascontiguousarray(
+                    _polyphase_upsample_8x(seg, half_taps=preset["half_taps"], window=preset["window"], beta=preset["beta"]),
+                    dtype=np.float64,
+                )
+                n_up = (len(up) // 8) * 8
+                if n_up == 0:
+                    continue
+                out_arr = np.empty(n_up // 8, dtype=np.uint8)
+                sdm5.sdm_modulate_custom(
+                    ctypes.byref(st),
+                    up.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    out_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                    n_up,
+                    c_order,
+                    c_arr,
+                    g_arr,
+                    c_clamp,
+                    dither_mode,
+                )
+                out_buf.extend(out_arr.tobytes())
+        elif sdm5 is not None and _SDM_HAS_EX:
             st = sdm_states[c]
             for start in range(0, n_frames, chunk_pcm):
                 seg = ch_sig[start : start + chunk_pcm]
@@ -905,6 +1079,7 @@ def modulate_pcm_to_dsd(
                 )
                 out_buf.extend(out_arr.tobytes())
         else:
+            rng = np.random.default_rng(42 + c)
             carry = float(sdm_states[c])
             for start in range(0, n_frames, chunk_pcm):
                 seg = ch_sig[start : start + chunk_pcm]
@@ -925,7 +1100,14 @@ def modulate_pcm_to_dsd(
                 carry = float(s[-1] - fl[-1])
                 out_buf.extend(np.packbits(bits, bitorder="big").tobytes())
             sdm_states[c] = carry
-        channel_data.append(bytes(out_buf))
+        return bytes(out_buf)
+
+    eff_workers = 1 if workers == 1 else get_parallel_workers(workers)
+    if sdm5 is not None and ch > 1 and n_frames >= 35280 and eff_workers > 1:
+        with ThreadPoolExecutor(max_workers=min(ch, eff_workers)) as pool:
+            channel_data = list(pool.map(_run_channel, range(ch)))
+    else:
+        channel_data = [_run_channel(c) for c in range(ch)]
 
     return channel_data, sdm_states
 
@@ -938,13 +1120,36 @@ def _read_pcm(
     sdm_dither: str = "tpdf",
     dsd_preset: str = "balanced",
     sdm_states: Optional[list] = None,
+    custom_profile: Optional[dict] = None,
+    downmix_stereo: bool = False,
+    dc_block: bool = False,
+    phase_invert: bool = False,
+    channel_map: str = "default",
+    workers: int = 0,
 ) -> DsdTrack:
-    """Decode .flac / .wav to 352.8 kHz float32 via ffmpeg, FIR-upsample 8x, and modulate to DSD64."""
+    """Decode .flac / .wav / .aiff / .m4a to 352.8 kHz float32 via ffmpeg and modulate to DSD64."""
     probed = _probe_pcm(path)
-    samples = load_pcm_float32(path, probed.channels, start_sec=start_sec, end_sec=end_sec, dsd_preset=dsd_preset)
-    channel_data, _ = modulate_pcm_to_dsd(
-        samples, sdm_order=sdm_order, sdm_dither=sdm_dither, dsd_preset=dsd_preset, sdm_states=sdm_states
+    samples = load_pcm_float32(
+        path,
+        probed.channels,
+        start_sec=start_sec,
+        end_sec=end_sec,
+        dsd_preset=dsd_preset,
+        downmix_stereo=downmix_stereo,
+        dc_block=dc_block,
+        phase_invert=phase_invert,
+        channel_map=channel_map,
     )
+    channel_data, _ = modulate_pcm_to_dsd(
+        samples,
+        sdm_order=sdm_order,
+        sdm_dither=sdm_dither,
+        dsd_preset=dsd_preset,
+        sdm_states=sdm_states,
+        custom_profile=custom_profile,
+        workers=workers,
+    )
+    probed.channels = len(channel_data)
     probed.channel_data = channel_data
     probed.sample_count = len(channel_data[0]) * 8
     return probed
@@ -958,6 +1163,12 @@ def _downsample_high_dsd_to_dsd64(
     sdm_order: str = "5th",
     sdm_dither: str = "tpdf",
     dsd_preset: str = "balanced",
+    custom_profile: Optional[dict] = None,
+    downmix_stereo: bool = False,
+    dc_block: bool = False,
+    phase_invert: bool = False,
+    channel_map: str = "default",
+    workers: int = 0,
 ) -> DsdTrack:
     """Downsample DSD128/256/512 (.dsf/.dff/.wv) to DSD64 via FFmpeg DXD (352.8 kHz) + selectable SDM."""
     ext = os.path.splitext(path)[1].lower()
@@ -969,14 +1180,41 @@ def _downsample_high_dsd_to_dsd64(
             res = subprocess.run([wvunpack, "--dsf", "-y", "-q", path, "-o", tmp_dsf], capture_output=True, text=True, creationflags=creation_flags)
             if res.returncode != 0 or not os.path.isfile(tmp_dsf):
                 raise RuntimeError(f"Failed to unpack high-rate WavPack DSD: {(res.stderr or res.stdout).strip()}")
-            samples = load_pcm_float32(tmp_dsf, probed.channels, start_sec=start_sec, end_sec=end_sec, dsd_preset=dsd_preset)
+            samples = load_pcm_float32(
+                tmp_dsf,
+                probed.channels,
+                start_sec=start_sec,
+                end_sec=end_sec,
+                dsd_preset=dsd_preset,
+                downmix_stereo=downmix_stereo,
+                dc_block=dc_block,
+                phase_invert=phase_invert,
+                channel_map=channel_map,
+            )
     else:
-        samples = load_pcm_float32(path, probed.channels, start_sec=start_sec, end_sec=end_sec, dsd_preset=dsd_preset)
+        samples = load_pcm_float32(
+            path,
+            probed.channels,
+            start_sec=start_sec,
+            end_sec=end_sec,
+            dsd_preset=dsd_preset,
+            downmix_stereo=downmix_stereo,
+            dc_block=dc_block,
+            phase_invert=phase_invert,
+            channel_map=channel_map,
+        )
 
-    channel_data, _ = modulate_pcm_to_dsd(samples, sdm_order=sdm_order, sdm_dither=sdm_dither, dsd_preset=dsd_preset)
+    channel_data, _ = modulate_pcm_to_dsd(
+        samples,
+        sdm_order=sdm_order,
+        sdm_dither=sdm_dither,
+        dsd_preset=dsd_preset,
+        custom_profile=custom_profile,
+        workers=workers,
+    )
     return DsdTrack(
         title=probed.title,
-        channels=probed.channels,
+        channels=len(channel_data),
         sample_rate=2822400,
         sample_count=len(channel_data[0]) * 8,
         channel_data=channel_data,
@@ -1038,6 +1276,46 @@ def probe_cue_tracks(cue_path: str) -> List[DsdTrack]:
     return tracks
 
 
+def probe_iso_tracks(iso_path: str, area_index: Optional[int] = None) -> List[DsdTrack]:
+    """Inspect an SACD ISO and return track entries suitable for lossless ISO-to-ISO authoring."""
+    from sacd_extractor import inspect_sacd_iso
+
+    disc = inspect_sacd_iso(iso_path)
+    if not disc.areas:
+        raise ValueError(f"No audio areas found in SACD ISO: {os.path.basename(iso_path)}")
+    a_idx = 0 if area_index is None else max(0, min(area_index, len(disc.areas) - 1))
+    area = disc.areas[a_idx]
+    out: List[DsdTrack] = []
+    for trk in area.tracks:
+        out.append(
+            DsdTrack(
+                title=trk.title,
+                channels=area.channels,
+                sample_rate=area.sample_rate,
+                sample_count=int(round(trk.duration_sec * area.sample_rate)),
+                channel_data=[],
+                artist=trk.performer or disc.album_artist,
+                album=disc.album_title,
+                album_artist=disc.album_artist,
+                composer=trk.composer,
+                songwriter=trk.songwriter,
+                arranger=trk.arranger,
+                isrc=trk.isrc,
+                year=disc.year,
+                genre=disc.genre,
+                source_path=iso_path,
+                pregap_sec=trk.pregap_sec,
+                iso_source_path=iso_path,
+                iso_area_index=a_idx,
+                iso_track_index=trk.index,
+                iso_start_lsn=trk.start_lsn,
+                iso_length_lsn=trk.length_lsn,
+                iso_is_dst=area.is_dst,
+            )
+        )
+    return out
+
+
 def probe_dsd_track(path: str) -> DsdTrack:
     """Read only header & metadata (instant, low RAM) for UI tracklists."""
     ext = os.path.splitext(path)[1].lower()
@@ -1047,9 +1325,9 @@ def probe_dsd_track(path: str) -> DsdTrack:
         return _probe_dff(path)
     elif ext == ".wv":
         return _probe_wv(path)
-    elif ext in (".flac", ".wav"):
+    elif ext in (".flac", ".wav", ".aiff", ".aif", ".m4a"):
         return _probe_pcm(path)
-    raise ValueError(f"Unsupported file extension '{ext}'. Use .dsf, .dff, .wv, .flac, .wav, or .cue.")
+    raise ValueError(f"Unsupported file extension '{ext}'. Use .dsf, .dff, .wv, .flac, .wav, .aiff, .m4a, or .cue.")
 
 
 def load_dsd_track(
@@ -1059,9 +1337,15 @@ def load_dsd_track(
     sdm_order: str = "5th",
     sdm_dither: str = "tpdf",
     dsd_preset: str = "balanced",
+    custom_profile: Optional[dict] = None,
+    downmix_stereo: bool = False,
+    dc_block: bool = False,
+    phase_invert: bool = False,
+    channel_map: str = "default",
+    workers: int = 0,
 ) -> DsdTrack:
     ext = os.path.splitext(path)[1].lower()
-    if ext in (".flac", ".wav"):
+    if ext in (".flac", ".wav", ".aiff", ".aif", ".m4a"):
         trk = _read_pcm(
             path,
             start_sec=start_sec,
@@ -1069,13 +1353,19 @@ def load_dsd_track(
             sdm_order=sdm_order,
             sdm_dither=sdm_dither,
             dsd_preset=dsd_preset,
+            custom_profile=custom_profile,
+            downmix_stereo=downmix_stereo,
+            dc_block=dc_block,
+            phase_invert=phase_invert,
+            channel_map=channel_map,
+            workers=workers,
         )
         trk.source_path = path
         return trk
 
     # Check if high-rate DSD (DSD128/256/512) -> automatically downsample to DSD64 via selectable SDM & preset
     probed = probe_dsd_track(path)
-    if probed.sample_rate > 2822400:
+    if probed.sample_rate > 2822400 or downmix_stereo or dc_block or phase_invert or channel_map != "default":
         return _downsample_high_dsd_to_dsd64(
             path,
             probed,
@@ -1084,6 +1374,12 @@ def load_dsd_track(
             sdm_order=sdm_order,
             sdm_dither=sdm_dither,
             dsd_preset=dsd_preset,
+            custom_profile=custom_profile,
+            downmix_stereo=downmix_stereo,
+            dc_block=dc_block,
+            phase_invert=phase_invert,
+            channel_map=channel_map,
+            workers=workers,
         )
 
     if ext == ".dsf":
@@ -1093,7 +1389,7 @@ def load_dsd_track(
     elif ext == ".wv":
         trk = _read_wv(path)
     else:
-        raise ValueError(f"Unsupported file extension '{ext}'. Use .dsf, .dff, .wv, .flac, or .wav.")
+        raise ValueError(f"Unsupported file extension '{ext}'. Use .dsf, .dff, .wv, .flac, .wav, .aiff, or .m4a.")
 
     # Slice DSD byte stream if loaded from a CUE sheet range
     if start_sec > 0.0 or end_sec is not None:
@@ -1104,3 +1400,99 @@ def load_dsd_track(
 
     trk.source_path = path
     return trk
+
+
+def _write_dsd64_dsf_from_track(trk: DsdTrack, out_path: str) -> None:
+    dsf_blk = 4096
+    ch = trk.channels
+    ch_type = {2: 2, 4: 4, 5: 6, 6: 7}.get(ch, ch)
+    min_b = min(len(c) for c in trk.channel_data)
+    padded_b = ((min_b + dsf_blk - 1) // dsf_blk) * dsf_blk
+    ch_lsb = [trk.channel_data[c][:min_b].translate(_BIT_REV).ljust(padded_b, b"\x69") for c in range(ch)]
+    payload = bytearray()
+    for off in range(0, padded_b, dsf_blk):
+        for c in range(ch):
+            payload.extend(ch_lsb[c][off : off + dsf_blk])
+
+    # Build minimal UTF-8 ID3v2.4 tag
+    frames = bytearray()
+
+    def _txt_f(fid: str, val: str):
+        if not val:
+            return
+        pl = b"\x03" + val.encode("utf-8", errors="replace")
+        frames.extend(fid.encode("ascii") + struct.pack(">IH", len(pl), 0) + pl)
+
+    _txt_f("TIT2", trk.title)
+    _txt_f("TPE1", trk.artist)
+    _txt_f("TALB", trk.album)
+    _txt_f("TCOM", trk.composer)
+    _txt_f("TSRC", trk.isrc)
+    if trk.year:
+        _txt_f("TYER", str(trk.year))
+    _txt_f("TCON", trk.genre)
+
+    id3 = b""
+    if frames:
+        sz = len(frames)
+        ss = bytes([(sz >> 21) & 0x7F, (sz >> 14) & 0x7F, (sz >> 7) & 0x7F, sz & 0x7F])
+        id3 = b"ID3\x04\x00\x00" + ss + bytes(frames)
+
+    data_sz = 12 + len(payload)
+    meta_off = (28 + 52 + data_sz) if id3 else 0
+    total_sz = 28 + 52 + data_sz + len(id3)
+    dsd_hdr = struct.pack("<4sQQQ", b"DSD ", 28, total_sz, meta_off)
+    fmt_hdr = struct.pack("<4sQIIIIIIQII", b"fmt ", 52, 1, 0, ch_type, ch, trk.sample_rate, 1, trk.sample_count, dsf_blk, 0)
+    data_hdr = struct.pack("<4sQ", b"data", data_sz)
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    with open(out_path, "wb") as f:
+        f.write(dsd_hdr + fmt_hdr + data_hdr + payload + id3)
+
+
+def transcode_high_dsd_to_file(
+    src_path: str,
+    out_path: str,
+    fmt: str = "dsf",
+    sdm_order: str = "7th",
+    sdm_dither: str = "tpdf",
+    dsd_preset: str = "archival",
+    custom_profile: Optional[dict] = None,
+    workers: int = 0,
+) -> str:
+    """Directly transcode DSD128/256/512 (or PCM) into DSD64 `.dsf` or `.wv` without ISO authoring."""
+    fmt_clean = fmt.strip().lower()
+    if fmt_clean not in ("dsf", "wv"):
+        raise ValueError(f"Unsupported DSD transcode output format: {fmt} (use 'dsf' or 'wv').")
+    trk = load_dsd_track(
+        src_path,
+        sdm_order=sdm_order,
+        sdm_dither=sdm_dither,
+        dsd_preset=dsd_preset,
+        custom_profile=custom_profile,
+        workers=workers,
+    )
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    if fmt_clean == "dsf":
+        _write_dsd64_dsf_from_track(trk, out_path)
+    else:
+        wavpack = _find_ffmpeg_tool("wavpack")
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        with tempfile.TemporaryDirectory(prefix="sacd_trans_wv_") as tmpdir:
+            tmp_dsf = os.path.join(tmpdir, "src.dsf")
+            _write_dsd64_dsf_from_track(trk, tmp_dsf)
+            wv_tags = ["-w", f"Title={trk.title}"]
+            if trk.artist:
+                wv_tags += ["-w", f"Artist={trk.artist}"]
+            if trk.album:
+                wv_tags += ["-w", f"Album={trk.album}"]
+            if trk.isrc:
+                wv_tags += ["-w", f"ISRC={trk.isrc}"]
+            res = subprocess.run(
+                [wavpack, "-y", "-q"] + wv_tags + [tmp_dsf, "-o", out_path],
+                capture_output=True,
+                text=True,
+                creationflags=creation_flags,
+            )
+            if res.returncode != 0 or not os.path.isfile(out_path):
+                raise RuntimeError(f"WavPack DSD transcode failed: {(res.stderr or res.stdout).strip()}")
+    return out_path

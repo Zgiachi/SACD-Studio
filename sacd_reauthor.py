@@ -10,10 +10,11 @@ import os
 import shutil
 import subprocess
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, List, Optional
 
 from dsd_reader import DsdTrack, load_dsd_track
-from dst_encoder import _find_cladst
+from dst_encoder import _find_cladst, encode_track_to_dst
 from sacd_builder import (
     AREA_TOC_START_LSN,
     AREA_TOC_SECTORS,
@@ -38,6 +39,7 @@ from sacd_extractor import (
     find_cover_art_near,
     inspect_sacd_iso,
 )
+from tools_manager import get_parallel_workers
 
 
 def _track_from_plain_frames(frames: List[bytes], area: SacdAreaInfo, trk: SacdTrackInfo, disc: SacdDiscInfo) -> DsdTrack:
@@ -120,6 +122,7 @@ def _repack_area(
     total_steps: int,
     progress_cb=None,
     cancel_event=None,
+    workers: int = 0,
 ) -> Dict:
     meta_tracks = [_meta_track_stub(area, t, disc) for t in area.tracks]
     dummy_toc = _build_area_toc(
@@ -136,6 +139,45 @@ def _repack_area(
     toc_sectors = len(dummy_toc) // SECTOR_SIZE
     audio_start_lsn = toc1_lsn + toc_sectors
 
+    # Stage 1: extract raw frames from ISO sequentially
+    extracted = []
+    for idx, trk in enumerate(area.tracks):
+        if cancel_event is not None and cancel_event.is_set():
+            raise BuildCancelledError("Re-authoring cancelled by user.")
+        frames, src_is_dst = _extract_raw_frames(disc, trk.start_lsn, trk.length_lsn)
+        if not frames:
+            raise ValueError(f"No audio frames found for track {trk.index} ({trk.title}).")
+        extracted.append((idx, trk, frames, src_is_dst))
+
+    def _transform_track(item):
+        idx, trk, frames, src_is_dst = item
+        if cancel_event is not None and cancel_event.is_set():
+            raise BuildCancelledError("Re-authoring cancelled by user.")
+        if src_is_dst and use_dst:
+            return ("dst_frames", frames)
+        if (not src_is_dst) and use_dst:
+            dsd_trk = _track_from_plain_frames(frames, area, trk, disc)
+            return ("dst_frames", encode_track_to_dst(dsd_trk))
+        if src_is_dst and (not use_dst):
+            return ("dsd_track", _track_from_dst_frames_decoded(frames, area, trk, disc))
+        return ("dsd_track", _track_from_plain_frames(frames, area, trk, disc))
+
+    eff_workers = 1 if workers == 1 else get_parallel_workers(workers)
+    if eff_workers > 1 and len(extracted) > 1:
+        if progress_cb:
+            verb = "DST-compressing" if use_dst else "Repacking"
+            progress_cb(step_offset, total_steps, f"{verb} {len(extracted)} {area.name} track(s) ({eff_workers} workers)...")
+        with ThreadPoolExecutor(max_workers=min(len(extracted), eff_workers)) as pool:
+            transformed = list(pool.map(_transform_track, extracted))
+    else:
+        transformed = []
+        for item in extracted:
+            idx, trk, _f, _d = item
+            if progress_cb:
+                verb = "Copying DST" if (area.is_dst and use_dst) else ("DST-compressing" if use_dst else "Decompressing DST" if area.is_dst else "Repacking DSD")
+                progress_cb(step_offset + idx, total_steps, f"{verb} {area.name} track {idx + 1}/{len(area.tracks)}: {trk.title}")
+            transformed.append(_transform_track(item))
+
     packed_tracks: List[bytes] = []
     track_lsns: List[int] = []
     track_sector_lens: List[int] = []
@@ -143,47 +185,15 @@ def _repack_area(
 
     cur_lsn = audio_start_lsn
     cur_frame = 0
-    for idx, trk in enumerate(area.tracks):
+    for kind, payload in transformed:
         if cancel_event is not None and cancel_event.is_set():
             raise BuildCancelledError("Re-authoring cancelled by user.")
-
-        if area.is_dst and use_dst:
-            verb = "Copying DST"
-        elif (not area.is_dst) and use_dst:
-            verb = "DST-compressing"
-        elif area.is_dst and (not use_dst):
-            verb = "Decompressing DST"
+        if kind == "dst_frames":
+            data, fcnt = _pack_dst_frames(payload, area.channels, cur_frame)
+        elif area.is_multichannel:
+            data, fcnt = _pack_track_multichannel(payload, cur_frame)
         else:
-            verb = "Repacking DSD"
-
-        if progress_cb:
-            progress_cb(step_offset + idx, total_steps, f"{verb} {area.name} track {idx + 1}/{len(area.tracks)}: {trk.title}")
-
-        frames, src_is_dst = _extract_raw_frames(disc, trk.start_lsn, trk.length_lsn)
-        if not frames:
-            raise ValueError(f"No audio frames found for track {trk.index} ({trk.title}).")
-
-        if cancel_event is not None and cancel_event.is_set():
-            raise BuildCancelledError("Re-authoring cancelled by user.")
-
-        if src_is_dst and use_dst:
-            # Fast-path: lossless DST frame passthrough without re-encoding
-            data, fcnt = _pack_dst_frames(frames, area.channels, cur_frame)
-        elif (not src_is_dst) and use_dst:
-            dsd_trk = _track_from_plain_frames(frames, area, trk, disc)
-            data, fcnt = _pack_track_dst(dsd_trk, cur_frame)
-        elif src_is_dst and (not use_dst):
-            dsd_trk = _track_from_dst_frames_decoded(frames, area, trk, disc)
-            if area.is_multichannel:
-                data, fcnt = _pack_track_multichannel(dsd_trk, cur_frame)
-            else:
-                data, fcnt = _pack_track_stereo_3_in_14(dsd_trk, cur_frame)
-        else:
-            dsd_trk = _track_from_plain_frames(frames, area, trk, disc)
-            if area.is_multichannel:
-                data, fcnt = _pack_track_multichannel(dsd_trk, cur_frame)
-            else:
-                data, fcnt = _pack_track_stereo_3_in_14(dsd_trk, cur_frame)
+            data, fcnt = _pack_track_stereo_3_in_14(payload, cur_frame)
 
         slen = len(data) // SECTOR_SIZE
         packed_tracks.append(data)
@@ -223,6 +233,7 @@ def reauthor_sacd_iso(
     use_dst: bool = True,
     progress_cb=None,
     cancel_event=None,
+    workers: int = 0,
 ) -> Dict:
     """
     Re-author an existing SACD ISO (DST lossless shrink and/or Stereo/Multichannel area strip)
@@ -248,12 +259,12 @@ def reauthor_sacd_iso(
     step = 0
 
     if sel_stereo:
-        area1 = _repack_area(disc, sel_stereo, cur_lsn, use_dst, step, total_steps, progress_cb, cancel_event)
+        area1 = _repack_area(disc, sel_stereo, cur_lsn, use_dst, step, total_steps, progress_cb, cancel_event, workers=workers)
         cur_lsn = area1["next_lsn"]
         step += len(sel_stereo.tracks)
 
     if sel_mch:
-        area2 = _repack_area(disc, sel_mch, cur_lsn, use_dst, step, total_steps, progress_cb, cancel_event)
+        area2 = _repack_area(disc, sel_mch, cur_lsn, use_dst, step, total_steps, progress_cb, cancel_event, workers=workers)
         cur_lsn = area2["next_lsn"]
 
     if cancel_event is not None and cancel_event.is_set():

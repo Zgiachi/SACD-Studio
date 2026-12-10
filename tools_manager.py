@@ -13,8 +13,27 @@ import urllib.request
 import zipfile
 from typing import Dict, List, Optional, Tuple
 
-APP_VERSION = "1.20"
+import hashlib
+import subprocess
+import time
+
+APP_VERSION = "1.30"
 GITHUB_REPO = "Zgiachi/SACD-Studio"
+
+DEFAULT_SETTINGS = {
+    "ui_mode": "basic",
+    "parallel_workers": 0,
+    "custom_ffmpeg_dir": "",
+    "custom_sdm_profile": "",
+    "watch_folder": "",
+    "default_limiter": "-0.1 dBFS Limiter",
+    "default_filename_template": "{track:02d} - {title}",
+    "default_replaygain": False,
+    "default_sdm_order": "7th-Order CRFB",
+    "default_sdm_dither": "TPDF",
+    "default_dsd_preset": "Balanced (SoXR)",
+    "check_updates_on_start": False,
+}
 
 FFMPEG_DOWNLOAD_URLS = [
     "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
@@ -46,15 +65,18 @@ def get_settings_path() -> str:
 
 
 def load_settings() -> dict:
+    merged = dict(DEFAULT_SETTINGS)
     path = get_settings_path()
     if not os.path.isfile(path):
-        return {}
+        return merged
     try:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
-            return data if isinstance(data, dict) else {}
+            if isinstance(data, dict):
+                merged.update(data)
     except Exception:
-        return {}
+        pass
+    return merged
 
 
 def save_settings(data: dict) -> str:
@@ -63,6 +85,18 @@ def save_settings(data: dict) -> str:
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2, ensure_ascii=False)
     return path
+
+
+def get_parallel_workers(requested: int = 0) -> int:
+    if requested and requested > 0:
+        return int(requested)
+    try:
+        cfg = int(load_settings().get("parallel_workers", 0) or 0)
+    except (TypeError, ValueError):
+        cfg = 0
+    if cfg > 0:
+        return cfg
+    return min(8, max(1, os.cpu_count() or 4))
 
 
 def find_tool_binary(name: str, extra_dirs: Optional[List[str]] = None) -> Optional[str]:
@@ -129,18 +163,18 @@ def find_sdm_library() -> Optional[str]:
     return None
 
 
-def _sdm_supports_extended(lib_path: str) -> bool:
+def _sdm_capabilities(lib_path: str) -> Tuple[bool, bool]:
     try:
         lib = ctypes.CDLL(lib_path)
-        return hasattr(lib, "sdm_modulate_ex")
+        return hasattr(lib, "sdm_modulate_ex"), hasattr(lib, "sdm_modulate_custom")
     except Exception:
-        return False
+        return False, False
 
 
 def check_tools_status() -> List[Dict[str, str]]:
     """Return status dicts for all external binaries and native SDM library."""
     results: List[Dict[str, str]] = []
-    tool_Specs = [
+    tool_specs = [
         ("cladst", "DST Encoder / Decoder", True),
         ("wavpack", "WavPack DSD Encoder", False),
         ("wvunpack", "WavPack DSD Unpacker", True),
@@ -148,7 +182,7 @@ def check_tools_status() -> List[Dict[str, str]]:
         ("ffprobe", "FFprobe (Audio Tag Probe)", False),
         ("ffplay", "FFplay (Fallback Audition)", False),
     ]
-    for name, desc, bundled in tool_Specs:
+    for name, desc, bundled in tool_specs:
         p = find_tool_binary(name)
         results.append(
             {
@@ -162,14 +196,19 @@ def check_tools_status() -> List[Dict[str, str]]:
 
     sdm_path = find_sdm_library()
     if sdm_path:
-        multi = _sdm_supports_extended(sdm_path)
-        status = "Available (Multi-Order 5th/7th)" if multi else "Available (Legacy 5th-Order)"
+        has_ex, has_custom = _sdm_capabilities(sdm_path)
+        if has_ex and has_custom:
+            status = "Available (5th/7th/8th + Custom)"
+        elif has_ex:
+            status = "Available (Multi-Order 5th/7th)"
+        else:
+            status = "Available (Legacy 5th-Order)"
     else:
         status = "NumPy Fallback"
     results.append(
         {
             "name": "sdm5",
-            "description": "Sigma-Delta Modulator C Library",
+            "description": "Sigma-Delta Modulator + EDC C Library",
             "status": status,
             "path": sdm_path or "—",
             "bundled": "Yes",
@@ -285,6 +324,7 @@ def check_for_github_update(current_version: str = APP_VERSION) -> Dict[str, obj
                 "update_available": False,
                 "release_url": f"https://github.com/{GITHUB_REPO}/releases",
                 "download_url": "",
+                "sha256_url": "",
                 "notes": "No published GitHub releases found yet.",
             }
         raise RuntimeError(f"GitHub API HTTP {exc.code}: {exc.reason}")
@@ -293,11 +333,7 @@ def check_for_github_update(current_version: str = APP_VERSION) -> Dict[str, obj
 
     tag = str(data.get("tag_name") or current_version)
     latest_clean = tag.lstrip("vV")
-    cur_t = _parse_ver_tuple(current_version)
-    lat_t = _parse_ver_tuple(latest_clean)
-    # Pad tuples for fair comparison (e.g., 1.20 vs 1.2.0 -> wait normalize 2-part vs 3-part if needed)
-    # Note: treat "1.20" and "1.2.0" carefully: if 1.20 -> (1, 20), 1.2.0 -> (1, 2, 0)
-    # Map 2-digit minor like "1.20" -> (1, 2, 0) when comparing with 3-part semver tags like v1.2.0
+
     def _norm(v: str) -> Tuple[int, int, int]:
         t = _parse_ver_tuple(v)
         if len(t) == 2 and t[1] >= 10 and t[1] % 10 == 0:
@@ -310,16 +346,128 @@ def check_for_github_update(current_version: str = APP_VERSION) -> Dict[str, obj
 
     update_avail = _norm(latest_clean) > _norm(current_version)
     download_url = ""
+    sha256_url = ""
     for asset in data.get("assets", []) or []:
         aname = str(asset.get("name") or "").lower()
-        if aname.endswith(".exe"):
+        if aname.endswith(".exe") and not download_url:
             download_url = str(asset.get("browser_download_url") or "")
-            break
+        elif aname.endswith(".sha256") and not sha256_url:
+            sha256_url = str(asset.get("browser_download_url") or "")
 
     return {
         "latest_version": tag,
         "update_available": update_avail,
         "release_url": str(data.get("html_url") or f"https://github.com/{GITHUB_REPO}/releases"),
         "download_url": download_url,
+        "sha256_url": sha256_url,
         "notes": str(data.get("body") or "").strip(),
     }
+
+
+def download_and_verify_update(
+    download_url: str,
+    sha256_url: Optional[str],
+    dest_path: str,
+    progress_cb=None,
+    cancel_event=None,
+) -> str:
+    """
+    Download an update binary to `dest_path`, verify SHA-256 against `sha256_url`
+    (if supplied), and return `dest_path`. Raises ValueError on checksum mismatch.
+    """
+    if not download_url:
+        raise ValueError("Missing release download URL.")
+
+    os.makedirs(os.path.dirname(os.path.abspath(dest_path)), exist_ok=True)
+    tmp_path = dest_path + ".part"
+
+    expected_sha256: Optional[str] = None
+    if sha256_url:
+        if progress_cb:
+            progress_cb(0, 1, "Fetching SHA-256 checksum...")
+        req_sha = urllib.request.Request(sha256_url, headers={"User-Agent": f"SACD-Studio/{APP_VERSION}"})
+        with urllib.request.urlopen(req_sha, timeout=20) as resp:
+            raw_sha = resp.read().decode("utf-8", errors="replace").strip()
+            if raw_sha:
+                token = raw_sha.split()[0].strip().lower()
+                if len(token) == 64 and all(c in "0123456789abcdef" for c in token):
+                    expected_sha256 = token
+                else:
+                    raise ValueError(f"Malformed SHA-256 file: {raw_sha!r}")
+
+    h = hashlib.sha256()
+    req_bin = urllib.request.Request(download_url, headers={"User-Agent": f"SACD-Studio/{APP_VERSION}"})
+    try:
+        with urllib.request.urlopen(req_bin, timeout=60) as resp:
+            total = int(resp.headers.get("Content-Length") or 0)
+            done = 0
+            with open(tmp_path, "wb") as out:
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise InterruptedError("Update download cancelled.")
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    h.update(chunk)
+                    done += len(chunk)
+                    if progress_cb:
+                        mb_d = done / (1024 * 1024)
+                        mb_t = total / (1024 * 1024) if total > 0 else 0.0
+                        msg = (
+                            f"Downloading update: {mb_d:.1f} / {mb_t:.1f} MB"
+                            if mb_t > 0
+                            else f"Downloading update: {mb_d:.1f} MB"
+                        )
+                        progress_cb(done, total or max(done, 1), msg)
+
+        actual_sha256 = h.hexdigest().lower()
+        if expected_sha256 is not None and actual_sha256 != expected_sha256:
+            raise ValueError(
+                f"SHA-256 verification failed: expected {expected_sha256}, got {actual_sha256}"
+            )
+        os.replace(tmp_path, dest_path)
+    except Exception:
+        if os.path.isfile(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
+
+    return dest_path
+
+
+def apply_windows_self_update(new_exe_path: str) -> str:
+    """
+    On frozen Windows builds, stage a batch script that waits for the current
+    executable PID to exit, swaps `new_exe_path` into `sys.executable`, and relaunches.
+    Returns the path to the generated swapper script.
+    """
+    if not os.path.isfile(new_exe_path):
+        raise FileNotFoundError(f"Downloaded update executable not found: {new_exe_path}")
+    if sys.platform != "win32" or not getattr(sys, "frozen", False):
+        raise RuntimeError("In-place EXE self-replacement is only supported in the frozen Windows .exe build.")
+
+    cur_exe = os.path.abspath(sys.executable)
+    pid = os.getpid()
+    bat_fd, bat_path = tempfile.mkstemp(prefix="sacd_self_upd_", suffix=".bat")
+    os.close(bat_fd)
+    script = (
+        "@echo off\r\n"
+        ":waitloop\r\n"
+        f'tasklist /FI "PID eq {pid}" 2>nul | find "{pid}" >nul\r\n'
+        "if not errorlevel 1 (\r\n"
+        "  timeout /t 1 /nobreak >nul\r\n"
+        "  goto waitloop\r\n"
+        ")\r\n"
+        f'move /Y "{os.path.abspath(new_exe_path)}" "{cur_exe}" >nul\r\n'
+        f'start "" "{cur_exe}"\r\n'
+        'del "%~f0"\r\n'
+    )
+    with open(bat_path, "w", encoding="ascii", errors="ignore") as f:
+        f.write(script)
+
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+    subprocess.Popen(["cmd.exe", "/c", bat_path], creationflags=creation_flags)
+    return bat_path

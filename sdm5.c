@@ -1,5 +1,5 @@
 /*
- * Multi-Order CRFB Noise-Shaping Sigma-Delta Modulator for DSD64 (2.8224 MHz).
+ * Multi-Order CRFB Noise-Shaping Sigma-Delta Modulator & DVD-ROM EDC Engine for DSD64 (2.8224 MHz).
  * Supports:
  * - Legacy API: sdm5_init / sdm5_modulate (5th-order CRFB, TPDF dither)
  * - Extended API: sdm_init / sdm_modulate_ex
@@ -7,11 +7,14 @@
  *       0 = 5th-Order CRFB (Standard, H_inf ~ 1.56)
  *       1 = 5th-Order Gentle Rolloff (Acoustic/Classical, H_inf ~ 1.37)
  *       2 = 7th-Order CRFB (Mastering, 3 resonator pairs, H_inf ~ 1.46)
+ *       3 = 8th-Order CLANS CRFB (Ultra Mastering, 4 resonator pairs, H_inf ~ 1.45)
  *   - dither_mode:
  *       0 = TPDF
  *       1 = RPDF
  *       2 = Shaped TPDF (1st-order high-pass TPDF)
  *       3 = None
+ * - Custom Profile API: sdm_modulate_custom (orders 3..8 arbitrary CRFB coefficients)
+ * - Archival EDC API: dvd_edc_sector / dvd_edc_verify_buffer (polynomial 0x80000011, big-endian)
  * Outputs packed MSB-first 1-bit DSD bytes.
  */
 
@@ -30,7 +33,7 @@ typedef struct {
 } sdm5_state_t;
 
 typedef struct {
-    double s[8];
+    double s[10];
     double prev_dither;
     uint32_t rng;
 } sdm_state_t;
@@ -41,7 +44,7 @@ EXPORT void sdm5_init(sdm5_state_t *st, uint32_t seed) {
 }
 
 EXPORT void sdm_init(sdm_state_t *st, uint32_t seed) {
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < 10; ++i) {
         st->s[i] = 0.0;
     }
     st->prev_dither = 0.0;
@@ -133,6 +136,84 @@ EXPORT void sdm5_modulate(sdm5_state_t *st, const double *in, uint8_t *out, size
 }
 
 /*
+ * Custom CRFB modulator supporting arbitrary orders 3..8.
+ */
+EXPORT void sdm_modulate_custom(
+    sdm_state_t *st,
+    const double *in,
+    uint8_t *out,
+    size_t n_samples,
+    int order,
+    const double *c_coef,
+    const double *g_coef,
+    double clamp_lim,
+    int dither_mode
+) {
+    if (order < 3) order = 3;
+    if (order > 8) order = 8;
+    if (clamp_lim <= 0.5) clamp_lim = 3.5;
+
+    double s[8];
+    double ns[8];
+    for (int i = 0; i < order; ++i) {
+        s[i] = st->s[i];
+    }
+    uint32_t rng = st->rng;
+    double prev_d = st->prev_dither;
+    int n_res = order / 2;
+    int res_parity = (order % 2 == 0) ? 0 : 1;
+
+    size_t n_bytes = n_samples >> 3;
+    size_t idx = 0;
+
+    for (size_t b = 0; b < n_bytes; ++b) {
+        uint8_t byte = 0;
+        for (int bit = 7; bit >= 0; --bit) {
+            double x = in[idx++];
+            if (x > 0.5) x = 0.5;
+            else if (x < -0.5) x = -0.5;
+
+            double d = next_dither(&rng, &prev_d, dither_mode);
+            double y = (s[order - 1] + x + d >= 0.0) ? 1.0 : -1.0;
+            if (y > 0.0) {
+                byte |= (uint8_t)(1u << bit);
+            }
+
+            double err = x - y;
+            for (int k = 0; k < order; ++k) {
+                double val = s[k] + c_coef[k] * err;
+                if (k > 0) {
+                    val += ns[k - 1];
+                }
+                if ((k % 2) == res_parity) {
+                    int g_idx = (k - res_parity) >> 1;
+                    if (g_idx < n_res && (k + 1) < order) {
+                        val -= g_coef[g_idx] * s[k + 1];
+                    }
+                }
+                ns[k] = val;
+            }
+
+            if (ns[order - 1] > clamp_lim || ns[order - 1] < -clamp_lim) {
+                for (int k = 0; k < order; ++k) {
+                    ns[k] *= 0.5;
+                }
+            }
+            for (int k = 0; k < order; ++k) {
+                s[k] = ns[k];
+            }
+        }
+        out[b] = byte;
+    }
+
+    for (int i = 0; i < order; ++i) {
+        st->s[i] = s[i];
+    }
+    st->prev_dither = prev_d;
+    st->rng = rng;
+}
+
+/*
  * Extended multi-order CRFB API.
  * Modulates `n_samples` (multiple of 8) float64 samples into `n_samples / 8` MSB-first DSD bytes.
  */
@@ -149,7 +230,62 @@ EXPORT void sdm_modulate_ex(
     uint32_t rng = st->rng;
     double prev_d = st->prev_dither;
 
-    if (order_mode == 2) {
+    if (order_mode == 3) {
+        /* 8th-Order CLANS CRFB (OSR=64, 4 resonator pairs, H_inf ~ 1.448) */
+        const double c0 = 1.2960354127e-07;
+        const double c1 = 4.3078234562e-06;
+        const double c2 = 6.9114541284e-05;
+        const double c3 = 7.9112636767e-04;
+        const double c4 = 6.2300438250e-03;
+        const double c5 = 3.8355601561e-02;
+        const double c6 = 1.6841480516e-01;
+        const double c7 = 5.2421497682e-01;
+        const double g0 = 7.1562781618e-05;
+        const double g1 = 5.1558977102e-04;
+        const double g2 = 1.2685764898e-03;
+        const double g3 = 1.9425968174e-03;
+
+        double s0 = st->s[0], s1 = st->s[1], s2 = st->s[2], s3 = st->s[3];
+        double s4 = st->s[4], s5 = st->s[5], s6 = st->s[6], s7 = st->s[7];
+
+        for (size_t b = 0; b < n_bytes; ++b) {
+            uint8_t byte = 0;
+            for (int bit = 7; bit >= 0; --bit) {
+                double x = in[idx++];
+                if (x > 0.5) x = 0.5;
+                else if (x < -0.5) x = -0.5;
+
+                double d = next_dither(&rng, &prev_d, dither_mode);
+                double y = (s7 + x + d >= 0.0) ? 1.0 : -1.0;
+                if (y > 0.0) {
+                    byte |= (uint8_t)(1u << bit);
+                }
+
+                double err = x - y;
+
+                double ns0 = s0 + c0 * err - g0 * s1;
+                double ns1 = s1 + c1 * err + ns0;
+                double ns2 = s2 + c2 * err + ns1 - g1 * s3;
+                double ns3 = s3 + c3 * err + ns2;
+                double ns4 = s4 + c4 * err + ns3 - g2 * s5;
+                double ns5 = s5 + c5 * err + ns4;
+                double ns6 = s6 + c6 * err + ns5 - g3 * s7;
+                double ns7 = s7 + c7 * err + ns6;
+
+                if (ns7 > 3.5 || ns7 < -3.5) {
+                    ns0 *= 0.5; ns1 *= 0.5; ns2 *= 0.5; ns3 *= 0.5;
+                    ns4 *= 0.5; ns5 *= 0.5; ns6 *= 0.5; ns7 *= 0.5;
+                }
+
+                s0 = ns0; s1 = ns1; s2 = ns2; s3 = ns3;
+                s4 = ns4; s5 = ns5; s6 = ns6; s7 = ns7;
+            }
+            out[b] = byte;
+        }
+
+        st->s[0] = s0; st->s[1] = s1; st->s[2] = s2; st->s[3] = s3;
+        st->s[4] = s4; st->s[5] = s5; st->s[6] = s6; st->s[7] = s7;
+    } else if (order_mode == 2) {
         /* 7th-Order CRFB (OSR=64, 3 resonator pairs @ ~6.8 / 15.2 / 21.0 kHz, H_inf ~ 1.464) */
         const double c1 = 0.00000281;
         const double c2 = 0.00006558;
@@ -250,4 +386,55 @@ EXPORT void sdm_modulate_ex(
 
     st->prev_dither = prev_d;
     st->rng = rng;
+}
+
+/*
+ * Fast DVD-ROM EDC (CRC-32, polynomial 0x80000011, big-endian) for 2,064-byte raw SACD sectors.
+ */
+static uint32_t _edc_table[256];
+static int _edc_ready = 0;
+
+static void _init_edc_table(void) {
+    if (_edc_ready) {
+        return;
+    }
+    const uint32_t poly = 0x80000011u;
+    for (uint32_t i = 0; i < 256; ++i) {
+        uint32_t c = i << 24;
+        for (int b = 0; b < 8; ++b) {
+            c = (c & 0x80000000u) ? ((c << 1) ^ poly) : (c << 1);
+        }
+        _edc_table[i] = c;
+    }
+    _edc_ready = 1;
+}
+
+EXPORT uint32_t dvd_edc_sector(const uint8_t *sec2060) {
+    _init_edc_table();
+    uint32_t crc = 0;
+    for (size_t i = 0; i < 2060; ++i) {
+        crc = (crc << 8) ^ _edc_table[((crc >> 24) ^ sec2060[i]) & 0xFFu];
+    }
+    return crc;
+}
+
+EXPORT size_t dvd_edc_verify_buffer(const uint8_t *buf, size_t n_sectors) {
+    _init_edc_table();
+    size_t errors = 0;
+    for (size_t s = 0; s < n_sectors; ++s) {
+        const uint8_t *sec = buf + s * 2064u;
+        uint32_t crc = 0;
+        for (size_t i = 0; i < 2060; ++i) {
+            crc = (crc << 8) ^ _edc_table[((crc >> 24) ^ sec[i]) & 0xFFu];
+        }
+        uint32_t stored =
+            ((uint32_t)sec[2060] << 24)
+            | ((uint32_t)sec[2061] << 16)
+            | ((uint32_t)sec[2062] << 8)
+            | ((uint32_t)sec[2063]);
+        if (crc != stored) {
+            ++errors;
+        }
+    }
+    return errors;
 }
