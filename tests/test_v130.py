@@ -705,8 +705,8 @@ def test_11_metadata_watch_folder_and_sha256_updater(tmp: Path):
     assert svc.scan_once() == 1  # Now drop.iso is stable on 2nd consecutive check
     assert ("drop.iso", "iso") in events
 
-    # Tools & Settings v1.30 defaults
-    assert APP_VERSION == "1.30"
+    # Tools & Settings v1.30+ defaults
+    assert tuple(int(x) for x in APP_VERSION.split(".")) >= (1, 30)
     assert DEFAULT_SETTINGS["ui_mode"] == "basic"
     assert get_parallel_workers(0) >= 1 and get_parallel_workers(3) == 3
 

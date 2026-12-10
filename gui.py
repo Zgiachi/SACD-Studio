@@ -33,7 +33,7 @@ from analyzer import (
     compute_sdm_comparison_curves,
     render_analysis_image,
 )
-from audio_player import QuickAuditionPlayer
+from audio_player import QuickAuditionPlayer, list_audio_devices
 from dsd_reader import (
     DsdTrack,
     load_sdm_profile,
@@ -148,6 +148,13 @@ SDM_ORDER_GUI_MAP = {
 SDM_DITHER_GUI_MAP = {"TPDF": "tpdf", "RPDF": "rpdf", "Shaped TPDF": "shaped", "None": "none"}
 DSD_PRESET_GUI_MAP = {"Balanced (SoXR)": "balanced", "Archival (Max)": "archival", "Fast": "fast"}
 WORKERS_GUI_MAP = {"Auto (Multi-Core)": 0, "1 Worker": 1, "2 Workers": 2, "4 Workers": 4, "8 Workers": 8}
+AUDIO_MODE_GUI_MAP = {
+    "WASAPI Shared": "wasapi_shared",
+    "WASAPI Exclusive": "wasapi_exclusive",
+    "WASAPI DoP (DSD)": "wasapi_dop",
+    "ASIO (Native/DoP)": "asio",
+}
+AUDIO_MODE_INV_MAP = {v: k for k, v in AUDIO_MODE_GUI_MAP.items()}
 
 
 @dataclass
@@ -886,8 +893,8 @@ class ToolsSettingsDialog(ctk.CTkToplevel):
         super().__init__(parent)
         self.app_ref = app_ref
         self.title(f"Tools, Settings & Updates — SACD Studio v{APP_VERSION}")
-        self.geometry("790x670")
-        self.minsize(700, 600)
+        self.geometry("790x710")
+        self.minsize(700, 640)
         self.configure(fg_color=BG_APP)
         self.transient(parent)
         self.grab_set()
@@ -980,6 +987,12 @@ class ToolsSettingsDialog(ctk.CTkToplevel):
         self.var_def_template = tk.StringVar(value=s.get("default_filename_template", DEFAULT_FILENAME_TEMPLATE))
         self.var_def_rg = tk.BooleanVar(value=bool(s.get("default_replaygain", False)))
         self.var_startup_upd = tk.BooleanVar(value=bool(s.get("check_updates_on_start", False)))
+        self.var_audio_mode = tk.StringVar(
+            value=AUDIO_MODE_INV_MAP.get(str(s.get("audio_output_mode", "wasapi_shared")), "WASAPI Shared")
+        )
+        self._saved_audio_dev_id = str(s.get("audio_device_id", "") or "")
+        self._audio_dev_map: Dict[str, str] = {}
+        self.var_audio_dev = tk.StringVar(value=str(s.get("audio_device_name", "System Default") or "System Default"))
 
         ctk.CTkLabel(cfg_card, text="Interface Mode", width=155, anchor="w", font=ctk.CTkFont(family="Segoe UI", size=12), text_color=TEXT_MUTED).grid(row=1, column=0, sticky="w", padx=14, pady=4)
         mode_w = ctk.CTkFrame(cfg_card, fg_color="transparent")
@@ -1017,8 +1030,28 @@ class ToolsSettingsDialog(ctk.CTkToplevel):
             height=30, corner_radius=8, fg_color=BG_INPUT, border_color=BORDER, button_color=BTN_SEC, button_hover_color=BTN_SEC_HOVER,
         ).grid(row=4, column=1, columnspan=2, sticky="ew", padx=(0, 14), pady=4)
 
+        ctk.CTkLabel(cfg_card, text="Audition Output", width=155, anchor="w", font=ctk.CTkFont(family="Segoe UI", size=12), text_color=TEXT_MUTED).grid(row=5, column=0, sticky="w", padx=14, pady=4)
+        aud_w = ctk.CTkFrame(cfg_card, fg_color="transparent")
+        aud_w.grid(row=5, column=1, columnspan=2, sticky="ew", padx=(0, 14), pady=4)
+        ctk.CTkOptionMenu(
+            aud_w, variable=self.var_audio_mode, values=list(AUDIO_MODE_GUI_MAP.keys()), width=156, height=28,
+            corner_radius=8, fg_color=BG_INPUT, button_color=BTN_SEC, button_hover_color=BTN_SEC_HOVER,
+            command=self._on_audio_mode_change,
+        ).pack(side="left", padx=(0, 8))
+        self.opt_audio_dev = ctk.CTkOptionMenu(
+            aud_w, variable=self.var_audio_dev, values=["System Default"], height=28,
+            corner_radius=8, fg_color=BG_INPUT, button_color=BTN_SEC, button_hover_color=BTN_SEC_HOVER,
+        )
+        self.opt_audio_dev.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        ctk.CTkButton(
+            aud_w, text="↻", width=32, height=28, corner_radius=8,
+            fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER,
+            command=lambda: self._refresh_audio_devices(preserve=False),
+        ).pack(side="left")
+        self._refresh_audio_devices(preserve=True)
+
         chk_row = ctk.CTkFrame(cfg_card, fg_color="transparent")
-        chk_row.grid(row=5, column=0, columnspan=3, sticky="ew", padx=14, pady=(4, 10))
+        chk_row.grid(row=6, column=0, columnspan=3, sticky="ew", padx=14, pady=(4, 10))
         ctk.CTkCheckBox(
             chk_row, text="Tag ReplayGain 2.0 by default", variable=self.var_def_rg,
             font=ctk.CTkFont(family="Segoe UI", size=12), text_color=TEXT_MUTED, fg_color=ACCENT, hover_color=ACCENT_HOVER,
@@ -1086,6 +1119,33 @@ class ToolsSettingsDialog(ctk.CTkToplevel):
         d = filedialog.askdirectory(title="Select folder containing ffmpeg / ffprobe / ffplay")
         if d:
             self.var_custom_ffmpeg.set(d)
+
+    def _on_audio_mode_change(self, _val=None):
+        self._refresh_audio_devices(preserve=False)
+
+    def _refresh_audio_devices(self, preserve: bool = True):
+        mode = AUDIO_MODE_GUI_MAP.get(self.var_audio_mode.get(), "wasapi_shared")
+        devs = list_audio_devices(mode)
+        if not devs:
+            devs = [{"id": "", "name": "System Default" if mode != "asio" else "(No ASIO drivers found)", "default": True}]
+        names: List[str] = []
+        self._audio_dev_map = {}
+        for d in devs:
+            nm = str(d.get("name", "System Default"))
+            if nm in self._audio_dev_map:
+                nm = f"{nm} [{len(self._audio_dev_map) + 1}]"
+            names.append(nm)
+            self._audio_dev_map[nm] = str(d.get("id", ""))
+        self.opt_audio_dev.configure(values=names)
+        chosen = names[0]
+        if preserve and self._saved_audio_dev_id:
+            for nm, did in self._audio_dev_map.items():
+                if did == self._saved_audio_dev_id:
+                    chosen = nm
+                    break
+        elif preserve and self.var_audio_dev.get() in self._audio_dev_map:
+            chosen = self.var_audio_dev.get()
+        self.var_audio_dev.set(chosen)
 
     def _start_ffmpeg_download(self):
         if self.downloading:
@@ -1235,6 +1295,9 @@ class ToolsSettingsDialog(ctk.CTkToplevel):
         s = load_settings()
         new_mode = "expert" if self.var_ui_mode.get().lower().startswith("expert") else "basic"
         new_workers = WORKERS_GUI_MAP.get(self.var_workers.get(), 0)
+        audio_mode = AUDIO_MODE_GUI_MAP.get(self.var_audio_mode.get(), "wasapi_shared")
+        audio_dev_name = self.var_audio_dev.get().strip() or "System Default"
+        audio_dev_id = self._audio_dev_map.get(audio_dev_name, "")
         s.update(
             {
                 "ui_mode": new_mode,
@@ -1244,6 +1307,9 @@ class ToolsSettingsDialog(ctk.CTkToplevel):
                 "default_filename_template": self.var_def_template.get().strip() or DEFAULT_FILENAME_TEMPLATE,
                 "default_replaygain": bool(self.var_def_rg.get()),
                 "check_updates_on_start": bool(self.var_startup_upd.get()),
+                "audio_output_mode": audio_mode,
+                "audio_device_id": audio_dev_id,
+                "audio_device_name": audio_dev_name,
             }
         )
         save_settings(s)
@@ -1251,6 +1317,8 @@ class ToolsSettingsDialog(ctk.CTkToplevel):
         self.app_ref.var_ext_limiter.set(s["default_limiter"])
         self.app_ref.var_ext_template.set(s["default_filename_template"])
         self.app_ref.var_ext_rg.set(s["default_replaygain"])
+        self.app_ref.var_audio_mode.set(AUDIO_MODE_INV_MAP.get(audio_mode, "WASAPI Shared"))
+        self.app_ref._apply_audio_output_settings()
         self.app_ref._set_ui_mode(new_mode, persist=False)
         self._refresh_tools()
         self.destroy()
@@ -1727,7 +1795,11 @@ class SacdBuilderApp(ctk.CTk):
         self.var_play_time = tk.StringVar(value="00:00 / 00:00")
         self.var_play_vol = tk.IntVar(value=85)
         self.var_ab_label = tk.StringVar(value="A/B: Master")
+        self.var_audio_mode = tk.StringVar(
+            value=AUDIO_MODE_INV_MAP.get(str(self.settings.get("audio_output_mode", "wasapi_shared")), "WASAPI Shared")
+        )
         self._audition_seek_dragging = False
+        self._apply_audio_output_settings()
 
         self.current_view = "create"
 
@@ -2041,14 +2113,15 @@ class SacdBuilderApp(ctk.CTk):
             if self.current_view in ("inspect", "batch"):
                 self._show_view("create")
 
-        # Audition bar A/B button
+        # Audition bar A/B & audio output mode controls
         for ref in getattr(self, "_audition_ui_refs", []):
-            ab_btn = ref.get("ab_btn")
-            if ab_btn is not None:
-                if is_exp:
-                    ab_btn.grid()
-                else:
-                    ab_btn.grid_remove()
+            for key in ("ab_btn", "mode_opt"):
+                w = ref.get(key)
+                if w is not None:
+                    if is_exp:
+                        w.grid()
+                    else:
+                        w.grid_remove()
 
         # View 1: Create SACD ISO
         if hasattr(self, "btn_add_iso"):
@@ -2208,13 +2281,49 @@ class SacdBuilderApp(ctk.CTk):
         vol_slider.set(self.var_play_vol.get())
         vol_slider.grid(row=0, column=7, padx=(0, 8), pady=6)
 
+        mode_opt = ctk.CTkOptionMenu(
+            bar, variable=self.var_audio_mode, values=list(AUDIO_MODE_GUI_MAP.keys()),
+            width=136, height=26, corner_radius=6, fg_color=BG_INPUT, button_color=BTN_SEC, button_hover_color=BTN_SEC_HOVER,
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            command=self._on_audition_mode_change,
+        )
+        mode_opt.grid(row=0, column=8, padx=(0, 8), pady=6)
+
         ctk.CTkLabel(
             bar, textvariable=self.var_play_status, width=210, anchor="e",
             font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_DIM,
-        ).grid(row=0, column=8, padx=(0, 10), pady=6)
+        ).grid(row=0, column=9, padx=(0, 10), pady=6)
 
-        self._audition_ui_refs.append({"play_btn": btn_play, "slider": slider, "ab_btn": btn_ab, "vol_slider": vol_slider})
+        self._audition_ui_refs.append({
+            "play_btn": btn_play,
+            "slider": slider,
+            "ab_btn": btn_ab,
+            "vol_slider": vol_slider,
+            "mode_opt": mode_opt,
+        })
         return bar
+
+    def _apply_audio_output_settings(self):
+        s = self.settings or {}
+        mode = AUDIO_MODE_GUI_MAP.get(self.var_audio_mode.get(), s.get("audio_output_mode", "wasapi_shared"))
+        dev_id = str(s.get("audio_device_id", "") or "")
+        excl_rate = int(s.get("audio_exclusive_rate", 88200) or 88200)
+        self.audition_player.configure_output(mode=mode, device_id=dev_id, exclusive_rate=excl_rate)
+
+    def _on_audition_mode_change(self, val: str):
+        mode = AUDIO_MODE_GUI_MAP.get(val, "wasapi_shared")
+        self.settings["audio_output_mode"] = mode
+        devs = list_audio_devices(mode)
+        valid_ids = {str(d.get("id", "")) for d in devs}
+        if str(self.settings.get("audio_device_id", "") or "") not in valid_ids:
+            if devs:
+                self.settings["audio_device_id"] = str(devs[0].get("id", ""))
+                self.settings["audio_device_name"] = str(devs[0].get("name", "System Default"))
+            else:
+                self.settings["audio_device_id"] = ""
+                self.settings["audio_device_name"] = "System Default"
+        save_settings(self.settings)
+        self._apply_audio_output_settings()
 
     def _on_audition_drag_start(self):
         self._audition_seek_dragging = True
@@ -2226,6 +2335,8 @@ class SacdBuilderApp(ctk.CTk):
             self.audition_player.seek(float(slider.get()) * dur)
 
     def _on_audition_volume(self, val: float):
+        if self.audition_player.is_dop_active:
+            return
         v = self.audition_player.set_volume(int(round(val)))
         self.var_play_vol.set(v)
         for ref in self._audition_ui_refs:
@@ -2237,18 +2348,79 @@ class SacdBuilderApp(ctk.CTk):
         new_mode = self.audition_player.toggle_ab_mode()
         self.var_ab_label.set("A/B: Master" if new_mode == "mastered" else "A/B: Raw")
 
+    def _play_selected_create_track(self):
+        entries = self._active_entries()
+        if not entries:
+            messagebox.showinfo("No Tracks", "Add a track in Create view first.")
+            return
+        sel = self.tree.selection()
+        idx = int(sel[0]) if sel and str(sel[0]).isdigit() else 0
+        idx = max(0, min(idx, len(entries) - 1))
+        entry = entries[idx]
+        trk = entry.track
+        lbl = f"{idx + 1:02d} - {trk.title}"
+        downmix = "bs775" if self.var_auto_downmix.get() else "off"
+        dc_blk = bool(self.var_dc_block.get())
+        ph_inv = bool(self.var_phase_invert.get())
+        ch_map = CH_MAP_GUI_MAP.get(self.var_ch_map.get(), "default")
+        err_cb = lambda m: self.after(0, lambda msg=m: messagebox.showerror("Audition Playback Error", msg))
+        if getattr(trk, "iso_source_path", ""):
+            try:
+                disc = inspect_sacd_iso(trk.iso_source_path)
+                area = disc.areas[trk.iso_area_index]
+                iso_trk = area.tracks[trk.iso_track_index]
+            except Exception as exc:
+                messagebox.showerror("Audition Playback Error", str(exc))
+                return
+            self.audition_player.play_iso_track_ab(
+                disc,
+                area,
+                iso_trk,
+                label=lbl,
+                on_error=err_cb,
+                pcm_gain_db=6.0,
+                pcm_lpf_hz=30000,
+                limiter_mode="limiter",
+                downmix_mode=downmix,
+                dc_block=dc_blk,
+                phase_invert=ph_inv,
+                channel_map=ch_map,
+            )
+        else:
+            self.audition_player.play_file_ab(
+                entry.path,
+                label=lbl,
+                on_error=err_cb,
+                pcm_gain_db=6.0,
+                pcm_lpf_hz=30000,
+                limiter_mode="limiter",
+                downmix_mode=downmix,
+                dc_block=dc_blk,
+                phase_invert=ph_inv,
+                channel_map=ch_map,
+                start_sec=float(getattr(trk, "start_sec", 0.0) or 0.0),
+                end_sec=getattr(trk, "end_sec", None),
+            )
+
     def _audition_step_track(self, delta: int):
-        tree = self.insp_tree if self.current_view == "inspect" else self.ext_tree
+        if self.current_view == "inspect":
+            tree = self.insp_tree
+        elif self.current_view == "create":
+            tree = self.tree
+        else:
+            tree = self.ext_tree
         children = list(tree.get_children())
         if not children:
             return
         sel = tree.selection()
-        cur = int(sel[0]) if sel else 0
+        cur = int(sel[0]) if sel and str(sel[0]).isdigit() else 0
         nxt = max(0, min(len(children) - 1, cur + delta))
         tree.selection_set(str(nxt))
         tree.see(str(nxt))
         if self.current_view == "inspect":
             self._play_selected_insp_track()
+        elif self.current_view == "create":
+            self._play_selected_create_track()
         else:
             self._play_selected_ext_track()
 
@@ -2260,11 +2432,17 @@ class SacdBuilderApp(ctk.CTk):
 
     def _audition_play_pause(self):
         _pos, _dur, state, _lbl = self.audition_player.get_status()
+        if state == "loading":
+            self.audition_player.stop()
+            self.var_play_status.set("Audition: Cancelled")
+            return
         if state in ("playing", "paused"):
             self.audition_player.pause_or_resume()
             return
         if self.current_view == "inspect":
             self._play_selected_insp_track()
+        elif self.current_view == "create":
+            self._play_selected_create_track()
         else:
             self._play_selected_ext_track()
 
@@ -2277,11 +2455,15 @@ class SacdBuilderApp(ctk.CTk):
             return
         try:
             pos, dur, state, lbl = self.audition_player.get_status()
+            is_dop = self.audition_player.is_dop_active
             if state == "loading":
                 self.var_play_status.set(f"Rendering audition: {lbl}...")
                 self.var_play_time.set("--:-- / --:--")
             elif state in ("playing", "paused"):
-                tag = "Playing" if state == "playing" else "Paused"
+                if is_dop:
+                    tag = "Playing (DoP Bit-Exact)" if state == "playing" else "Paused (DoP Bit-Exact)"
+                else:
+                    tag = "Playing" if state == "playing" else "Paused"
                 self.var_play_status.set(f"{tag}: {lbl}")
                 self.var_play_time.set(f"{_fmt_duration(pos)} / {_fmt_duration(dur)}")
                 if not self._audition_seek_dragging and dur > 0:
@@ -2289,7 +2471,7 @@ class SacdBuilderApp(ctk.CTk):
                     for ref in self._audition_ui_refs:
                         ref["slider"].set(frac)
             else:
-                if dur > 0 and self.var_play_status.get().startswith(("Playing:", "Paused:", "Rendering")):
+                if dur > 0 and self.var_play_status.get().startswith(("Playing", "Paused", "Rendering")):
                     self.var_play_status.set("Audition: Idle")
                     self.var_play_time.set(f"00:00 / {_fmt_duration(dur)}")
                     for ref in self._audition_ui_refs:
@@ -2297,6 +2479,15 @@ class SacdBuilderApp(ctk.CTk):
             btn_txt = "❚❚" if state == "playing" else "▶"
             for ref in self._audition_ui_refs:
                 ref["play_btn"].configure(text=btn_txt)
+                vs = ref.get("vol_slider")
+                if vs is not None and ref.get("_dop_locked") != is_dop:
+                    ref["_dop_locked"] = is_dop
+                    if is_dop:
+                        vs.set(100)
+                        vs.configure(state="disabled")
+                    else:
+                        vs.configure(state="normal")
+                        vs.set(self.var_play_vol.get())
         except Exception:
             pass
         self.after(250, self._poll_audition_ui)

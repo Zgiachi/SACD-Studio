@@ -17,7 +17,7 @@ import hashlib
 import subprocess
 import time
 
-APP_VERSION = "1.30"
+APP_VERSION = "1.40"
 GITHUB_REPO = "Zgiachi/SACD-Studio"
 
 DEFAULT_SETTINGS = {
@@ -33,6 +33,10 @@ DEFAULT_SETTINGS = {
     "default_sdm_dither": "TPDF",
     "default_dsd_preset": "Balanced (SoXR)",
     "check_updates_on_start": False,
+    "audio_output_mode": "wasapi_shared",
+    "audio_device_id": "",
+    "audio_device_name": "System Default",
+    "audio_exclusive_rate": 88200,
 }
 
 FFMPEG_DOWNLOAD_URLS = [
@@ -163,6 +167,27 @@ def find_sdm_library() -> Optional[str]:
     return None
 
 
+def find_audio_out_library() -> Optional[str]:
+    env_lib = os.environ.get("SACD_AUDIO_OUT_LIB")
+    if env_lib and os.path.isfile(env_lib):
+        return env_lib
+    ext = ".dll" if sys.platform == "win32" else ".so"
+    candidates: List[str] = []
+    if getattr(sys, "frozen", False):
+        exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+        candidates.append(os.path.join(exe_dir, "bin", f"audio_out{ext}"))
+        if hasattr(sys, "_MEIPASS"):
+            candidates.append(os.path.join(sys._MEIPASS, "bin", f"audio_out{ext}"))
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates.append(os.path.join(here, "bin", f"audio_out{ext}"))
+    if sys.platform != "win32":
+        candidates.append(os.path.join(here, "bin", "audio_out.dll"))
+    for c in candidates:
+        if os.path.isfile(c):
+            return c
+    return None
+
+
 def _sdm_capabilities(lib_path: str) -> Tuple[bool, bool]:
     try:
         lib = ctypes.CDLL(lib_path)
@@ -172,7 +197,7 @@ def _sdm_capabilities(lib_path: str) -> Tuple[bool, bool]:
 
 
 def check_tools_status() -> List[Dict[str, str]]:
-    """Return status dicts for all external binaries and native SDM library."""
+    """Return status dicts for all external binaries and native SDM/Audio libraries."""
     results: List[Dict[str, str]] = []
     tool_specs = [
         ("cladst", "DST Encoder / Decoder", True),
@@ -211,6 +236,31 @@ def check_tools_status() -> List[Dict[str, str]]:
             "description": "Sigma-Delta Modulator + EDC C Library",
             "status": status,
             "path": sdm_path or "—",
+            "bundled": "Yes",
+        }
+    )
+
+    ao_path = find_audio_out_library()
+    if ao_path:
+        if sys.platform == "win32":
+            try:
+                lib = ctypes.CDLL(ao_path)
+                if hasattr(lib, "audio_open_wasapi") and hasattr(lib, "audio_open_asio"):
+                    ao_status = "Available (WASAPI / DoP / ASIO)"
+                else:
+                    ao_status = "Incomplete Exports"
+            except Exception:
+                ao_status = "Load Error"
+        else:
+            ao_status = "Windows DLL (Bundled)"
+    else:
+        ao_status = "Missing"
+    results.append(
+        {
+            "name": "audio_out",
+            "description": "Native Audio Engine (WASAPI / DoP / ASIO)",
+            "status": ao_status,
+            "path": ao_path or "—",
             "bundled": "Yes",
         }
     )
