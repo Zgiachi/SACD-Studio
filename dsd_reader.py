@@ -8,19 +8,49 @@ import ctypes
 import json
 import os
 import re
-import shutil
 import struct
 import subprocess
-import sys
 import tempfile
 from dataclasses import dataclass
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
 from cue_utils import parse_cue_sheet
+from tools_manager import find_sdm_library, find_tool_binary
 
 _SUPPORTED_DSD_RATES = (2822400, 5644800, 11289600, 22579200)  # DSD64, DSD128, DSD256, DSD512
+
+SDM_ORDER_MAP = {
+    "5th": 0,
+    "5th-order": 0,
+    "5th-order crfb": 0,
+    "standard": 0,
+    "gentle": 1,
+    "5th_gentle": 1,
+    "5th-gentle": 1,
+    "5th-order gentle": 1,
+    "5th-order gentle rolloff": 1,
+    "7th": 2,
+    "7th-order": 2,
+    "7th-order crfb": 2,
+    "7th-order mastering": 2,
+}
+
+SDM_DITHER_MAP = {
+    "tpdf": 0,
+    "rpdf": 1,
+    "shaped": 2,
+    "shaped tpdf": 2,
+    "none": 3,
+    "off": 3,
+}
+
+DSD_PRESETS = {
+    "fast": {"half_taps": 8, "window": "blackman", "beta": 0.0, "soxr_prec": 20, "aresample_taps": 32},
+    "balanced": {"half_taps": 16, "window": "kaiser", "beta": 9.0, "soxr_prec": 28, "aresample_taps": 64},
+    "archival": {"half_taps": 32, "window": "kaiser", "beta": 12.0, "soxr_prec": 33, "aresample_taps": 128},
+}
 
 
 class _Sdm5State(ctypes.Structure):
@@ -34,20 +64,31 @@ class _Sdm5State(ctypes.Structure):
     ]
 
 
+class _SdmStateEx(ctypes.Structure):
+    _fields_ = [
+        ("s", ctypes.c_double * 8),
+        ("prev_dither", ctypes.c_double),
+        ("rng", ctypes.c_uint32),
+    ]
+
+
 _SDM5_DLL = None
+_SDM_HAS_EX = False
+_FFMPEG_SOXR_CACHE: Optional[bool] = None
 
 
 def _load_sdm5_dll():
-    global _SDM5_DLL
+    global _SDM5_DLL, _SDM_HAS_EX
     if _SDM5_DLL is not None:
         return _SDM5_DLL
-    candidates = []
-    if getattr(sys, "frozen", False):
-        if hasattr(sys, "_MEIPASS"):
-            candidates.append(os.path.join(sys._MEIPASS, "bin", "sdm5.dll"))
-        candidates.append(os.path.join(os.path.dirname(sys.executable), "bin", "sdm5.dll"))
-    here = os.path.dirname(os.path.abspath(__file__))
-    candidates.append(os.path.join(here, "bin", "sdm5.dll"))
+    candidates: List[str] = []
+    env_lib = os.environ.get("SACD_SDM_LIB", "").strip()
+    if env_lib and os.path.isfile(env_lib):
+        candidates.append(env_lib)
+    found = find_sdm_library()
+    if found:
+        candidates.append(found)
+
     for c in candidates:
         if os.path.isfile(c):
             dll = ctypes.CDLL(c)
@@ -58,22 +99,46 @@ def _load_sdm5_dll():
                 ctypes.POINTER(ctypes.c_uint8),
                 ctypes.c_size_t,
             ]
+            if hasattr(dll, "sdm_init") and hasattr(dll, "sdm_modulate_ex"):
+                dll.sdm_init.argtypes = [ctypes.POINTER(_SdmStateEx), ctypes.c_uint32]
+                dll.sdm_modulate_ex.argtypes = [
+                    ctypes.POINTER(_SdmStateEx),
+                    ctypes.POINTER(ctypes.c_double),
+                    ctypes.POINTER(ctypes.c_uint8),
+                    ctypes.c_size_t,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                ]
+                _SDM_HAS_EX = True
             _SDM5_DLL = dll
             return dll
     return None
 
 
-def _polyphase_upsample_8x(sig: np.ndarray, half_taps: int = 8) -> np.ndarray:
-    """Pure-NumPy 8x windowed-sinc polyphase FIR low-pass upsampler (Blackman window)."""
+def _ffmpeg_has_soxr(ffmpeg_path: str) -> bool:
+    global _FFMPEG_SOXR_CACHE
+    if _FFMPEG_SOXR_CACHE is not None:
+        return _FFMPEG_SOXR_CACHE
+    try:
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        res = subprocess.run([ffmpeg_path, "-buildconf"], capture_output=True, text=True, creationflags=creation_flags)
+        _FFMPEG_SOXR_CACHE = "--enable-libsoxr" in (res.stdout or "")
+    except Exception:
+        _FFMPEG_SOXR_CACHE = False
+    return _FFMPEG_SOXR_CACHE
+
+
+def _polyphase_upsample_8x(sig: np.ndarray, half_taps: int = 8, window: str = "blackman", beta: float = 9.0) -> np.ndarray:
+    """Pure-NumPy 8x windowed-sinc polyphase FIR low-pass upsampler (Blackman or Kaiser window)."""
     up = 8
     n_taps = 2 * half_taps * up + 1
     k = np.arange(n_taps, dtype=np.float64) - half_taps * up
-    h = np.sinc(k / up) * np.blackman(n_taps)
+    win = np.kaiser(n_taps, beta) if window == "kaiser" else np.blackman(n_taps)
+    h = np.sinc(k / up) * win
     # Normalize each polyphase branch for exact unity DC gain
     padded = np.pad(sig.astype(np.float64), (half_taps, half_taps), mode="edge")
     out = np.empty((len(sig), up), dtype=np.float64)
     for phase in range(up):
-        # Extract taps for this phase
         taps = h[phase::up]
         taps = taps / np.sum(taps)
         out[:, phase] = np.convolve(padded, taps, mode="valid")[: len(sig)]
@@ -99,6 +164,7 @@ class DsdTrack:
     source_path: str = ""
     start_sec: float = 0.0
     end_sec: Optional[float] = None
+    pregap_sec: float = 0.0
 
     @property
     def duration_seconds(self) -> float:
@@ -425,21 +491,11 @@ def _read_dff(path: str, fallback_name: Optional[str] = None) -> DsdTrack:
 
 
 def _find_wvunpack() -> str:
-    candidates = []
-    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
-        candidates.append(os.path.join(sys._MEIPASS, "bin", "wvunpack.exe"))
-        candidates.append(os.path.join(sys._MEIPASS, "wvunpack.exe"))
-    here = os.path.dirname(os.path.abspath(__file__))
-    candidates.append(os.path.join(here, "bin", "wvunpack.exe"))
-    candidates.append(os.path.join(here, "wvunpack.exe"))
-    for c in candidates:
-        if os.path.isfile(c):
-            return c
-    found = shutil.which("wvunpack")
+    found = find_tool_binary("wvunpack")
     if found:
         return found
     raise FileNotFoundError(
-        "wvunpack.exe not found. Place wvunpack.exe in the 'bin' folder or add WavPack to PATH."
+        "wvunpack not found. Place wvunpack.exe in the 'bin' folder or add WavPack to PATH."
     )
 
 
@@ -670,24 +726,10 @@ def _probe_wv(path: str) -> DsdTrack:
 
 
 def _find_ffmpeg_tool(name: str) -> str:
-    candidates = []
-    if getattr(sys, "frozen", False):
-        exe_dir = os.path.dirname(sys.executable)
-        candidates.append(os.path.join(exe_dir, "bin", f"{name}.exe"))
-        candidates.append(os.path.join(exe_dir, f"{name}.exe"))
-        if hasattr(sys, "_MEIPASS"):
-            candidates.append(os.path.join(sys._MEIPASS, "bin", f"{name}.exe"))
-            candidates.append(os.path.join(sys._MEIPASS, f"{name}.exe"))
-    here = os.path.dirname(os.path.abspath(__file__))
-    candidates.append(os.path.join(here, "bin", f"{name}.exe"))
-    candidates.append(rf"C:\ffmpeg\bin\{name}.exe")
-    for c in candidates:
-        if os.path.isfile(c):
-            return c
-    found = shutil.which(name)
+    found = find_tool_binary(name)
     if found:
         return found
-    raise FileNotFoundError(f"{name}.exe not found. Install FFmpeg or place {name}.exe in the 'bin' folder.")
+    raise FileNotFoundError(f"{name} not found. Install FFmpeg or use Tools & Settings -> Download FFmpeg.")
 
 
 def _probe_pcm(path: str) -> DsdTrack:
@@ -742,11 +784,17 @@ def _probe_pcm(path: str) -> DsdTrack:
     )
 
 
-def _read_pcm(path: str, start_sec: float = 0.0, end_sec: Optional[float] = None) -> DsdTrack:
-    """Decode .flac / .wav to 352.8 kHz float32 via ffmpeg, FIR-upsample 8x via scipy, and modulate to DSD64."""
-    probed = _probe_pcm(path)
+def load_pcm_float32(
+    path: str,
+    channels: int,
+    start_sec: float = 0.0,
+    end_sec: Optional[float] = None,
+    dsd_preset: str = "balanced",
+) -> np.ndarray:
+    """Decode any audio file (.flac/.wav/high-DSD) to 352.8 kHz float32 (N, channels) using preset resampler."""
     ffmpeg = _find_ffmpeg_tool("ffmpeg")
-    ch = probed.channels
+    preset_key = (dsd_preset or "balanced").strip().lower()
+    preset = DSD_PRESETS.get(preset_key, DSD_PRESETS["balanced"])
     creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
     cmd = [ffmpeg, "-v", "error"]
@@ -754,7 +802,14 @@ def _read_pcm(path: str, start_sec: float = 0.0, end_sec: Optional[float] = None
         cmd += ["-ss", f"{start_sec:.6f}"]
     if end_sec is not None:
         cmd += ["-to", f"{end_sec:.6f}"]
-    cmd += ["-i", path, "-ac", str(ch), "-ar", "352800", "-f", "f32le", "pipe:1"]
+    cmd += ["-i", path]
+
+    if _ffmpeg_has_soxr(ffmpeg):
+        af_res = f"aresample=resampler=soxr:precision={preset['soxr_prec']}:osr=352800"
+    else:
+        af_res = f"aresample=filter_size={preset['aresample_taps']}:phase_shift=10:cutoff=0.95:osr=352800"
+
+    cmd += ["-af", af_res, "-ac", str(channels), "-ar", "352800", "-f", "f32le", "pipe:1"]
 
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=creation_flags)
     raw_f32, stderr_b = proc.communicate()
@@ -762,26 +817,82 @@ def _read_pcm(path: str, start_sec: float = 0.0, end_sec: Optional[float] = None
         raise RuntimeError(f"FFmpeg decode failed for '{os.path.basename(path)}': {stderr_b.decode('utf-8', errors='replace').strip()}")
 
     samples = np.frombuffer(raw_f32, dtype="<f4")
-    n_frames = len(samples) // ch
+    n_frames = len(samples) // channels
     if n_frames == 0:
         raise ValueError(f"Decoded 0 audio samples from '{os.path.basename(path)}'.")
-    samples = samples[: n_frames * ch].reshape(n_frames, ch)
+    return samples[: n_frames * channels].reshape(n_frames, channels)
 
-    # Polyphase FIR 8x oversampling (352.8 kHz -> 2.8224 MHz) + 5th-order CRFB Sigma-Delta modulation (MSB-first)
+
+def modulate_pcm_to_dsd(
+    samples: np.ndarray,
+    sdm_order: str = "5th",
+    sdm_dither: str = "tpdf",
+    dsd_preset: str = "balanced",
+    sdm_states: Optional[list] = None,
+) -> Tuple[List[bytes], list]:
+    """
+    8x polyphase FIR upsample (352.8 kHz -> 2.8224 MHz) and sigma-delta modulate
+    float32 PCM array `(n_frames, channels)` into MSB-first planar DSD bytes.
+    Optionally carries `sdm_states` continuously across consecutive tracks.
+    """
+    n_frames, ch = samples.shape
+    preset = DSD_PRESETS.get((dsd_preset or "balanced").strip().lower(), DSD_PRESETS["balanced"])
+    order_mode = SDM_ORDER_MAP.get((sdm_order or "5th").strip().lower(), 0)
+    dither_mode = SDM_DITHER_MAP.get((sdm_dither or "tpdf").strip().lower(), 0)
+
     channel_data: List[bytes] = []
     chunk_pcm = 352800  # 1-second chunks to keep RAM usage low
     sdm5 = _load_sdm5_dll()
     rng = np.random.default_rng(42)
 
+    if sdm_states is None or len(sdm_states) != ch:
+        if sdm5 is not None and _SDM_HAS_EX:
+            sdm_states = []
+            for c in range(ch):
+                st = _SdmStateEx()
+                sdm5.sdm_init(ctypes.byref(st), 42 + c)
+                sdm_states.append(st)
+        elif sdm5 is not None:
+            sdm_states = []
+            for c in range(ch):
+                st = _Sdm5State()
+                sdm5.sdm5_init(ctypes.byref(st), 42 + c)
+                sdm_states.append(st)
+        else:
+            sdm_states = [0.0] * ch
+
     for c in range(ch):
         ch_sig = samples[:, c]
         out_buf = bytearray()
-        if sdm5 is not None:
-            st = _Sdm5State()
-            sdm5.sdm5_init(ctypes.byref(st), 42 + c)
+        if sdm5 is not None and _SDM_HAS_EX:
+            st = sdm_states[c]
             for start in range(0, n_frames, chunk_pcm):
                 seg = ch_sig[start : start + chunk_pcm]
-                up = np.ascontiguousarray(_polyphase_upsample_8x(seg), dtype=np.float64)
+                up = np.ascontiguousarray(
+                    _polyphase_upsample_8x(seg, half_taps=preset["half_taps"], window=preset["window"], beta=preset["beta"]),
+                    dtype=np.float64,
+                )
+                n_up = (len(up) // 8) * 8
+                if n_up == 0:
+                    continue
+                out_arr = np.empty(n_up // 8, dtype=np.uint8)
+                sdm5.sdm_modulate_ex(
+                    ctypes.byref(st),
+                    up.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    out_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                    n_up,
+                    order_mode,
+                    dither_mode,
+                )
+                out_buf.extend(out_arr.tobytes())
+        elif sdm5 is not None:
+            st = sdm_states[c]
+            for start in range(0, n_frames, chunk_pcm):
+                seg = ch_sig[start : start + chunk_pcm]
+                up = np.ascontiguousarray(
+                    _polyphase_upsample_8x(seg, half_taps=preset["half_taps"], window=preset["window"], beta=preset["beta"]),
+                    dtype=np.float64,
+                )
                 n_up = (len(up) // 8) * 8
                 if n_up == 0:
                     continue
@@ -794,11 +905,16 @@ def _read_pcm(path: str, start_sec: float = 0.0, end_sec: Optional[float] = None
                 )
                 out_buf.extend(out_arr.tobytes())
         else:
-            carry = 0.0
+            carry = float(sdm_states[c])
             for start in range(0, n_frames, chunk_pcm):
                 seg = ch_sig[start : start + chunk_pcm]
-                up = _polyphase_upsample_8x(seg)
-                dither = (rng.random(len(up)) - rng.random(len(up))) * 0.002
+                up = _polyphase_upsample_8x(seg, half_taps=preset["half_taps"], window=preset["window"], beta=preset["beta"])
+                if dither_mode == 3:
+                    dither = 0.0
+                elif dither_mode == 1:
+                    dither = (rng.random(len(up)) - 0.5) * 0.0024
+                else:
+                    dither = (rng.random(len(up)) - rng.random(len(up))) * 0.002
                 np.clip(up + dither, -0.5, 0.5, out=up)
                 s = np.cumsum(up * 0.5 + 0.5) + carry
                 fl = np.floor(s)
@@ -808,15 +924,42 @@ def _read_pcm(path: str, start_sec: float = 0.0, end_sec: Optional[float] = None
                 bits = (fl > prev_fl).astype(np.uint8)
                 carry = float(s[-1] - fl[-1])
                 out_buf.extend(np.packbits(bits, bitorder="big").tobytes())
+            sdm_states[c] = carry
         channel_data.append(bytes(out_buf))
 
+    return channel_data, sdm_states
+
+
+def _read_pcm(
+    path: str,
+    start_sec: float = 0.0,
+    end_sec: Optional[float] = None,
+    sdm_order: str = "5th",
+    sdm_dither: str = "tpdf",
+    dsd_preset: str = "balanced",
+    sdm_states: Optional[list] = None,
+) -> DsdTrack:
+    """Decode .flac / .wav to 352.8 kHz float32 via ffmpeg, FIR-upsample 8x, and modulate to DSD64."""
+    probed = _probe_pcm(path)
+    samples = load_pcm_float32(path, probed.channels, start_sec=start_sec, end_sec=end_sec, dsd_preset=dsd_preset)
+    channel_data, _ = modulate_pcm_to_dsd(
+        samples, sdm_order=sdm_order, sdm_dither=sdm_dither, dsd_preset=dsd_preset, sdm_states=sdm_states
+    )
     probed.channel_data = channel_data
     probed.sample_count = len(channel_data[0]) * 8
     return probed
 
 
-def _downsample_high_dsd_to_dsd64(path: str, probed: DsdTrack, start_sec: float = 0.0, end_sec: Optional[float] = None) -> DsdTrack:
-    """Downsample DSD128/256/512 (.dsf/.dff/.wv) to DSD64 via FFmpeg DXD (352.8 kHz) + 5th-order SDM."""
+def _downsample_high_dsd_to_dsd64(
+    path: str,
+    probed: DsdTrack,
+    start_sec: float = 0.0,
+    end_sec: Optional[float] = None,
+    sdm_order: str = "5th",
+    sdm_dither: str = "tpdf",
+    dsd_preset: str = "balanced",
+) -> DsdTrack:
+    """Downsample DSD128/256/512 (.dsf/.dff/.wv) to DSD64 via FFmpeg DXD (352.8 kHz) + selectable SDM."""
     ext = os.path.splitext(path)[1].lower()
     if ext == ".wv":
         wvunpack = _find_wvunpack()
@@ -826,22 +969,31 @@ def _downsample_high_dsd_to_dsd64(path: str, probed: DsdTrack, start_sec: float 
             res = subprocess.run([wvunpack, "--dsf", "-y", "-q", path, "-o", tmp_dsf], capture_output=True, text=True, creationflags=creation_flags)
             if res.returncode != 0 or not os.path.isfile(tmp_dsf):
                 raise RuntimeError(f"Failed to unpack high-rate WavPack DSD: {(res.stderr or res.stdout).strip()}")
-            trk = _read_pcm(tmp_dsf, start_sec=start_sec, end_sec=end_sec)
+            samples = load_pcm_float32(tmp_dsf, probed.channels, start_sec=start_sec, end_sec=end_sec, dsd_preset=dsd_preset)
     else:
-        trk = _read_pcm(path, start_sec=start_sec, end_sec=end_sec)
+        samples = load_pcm_float32(path, probed.channels, start_sec=start_sec, end_sec=end_sec, dsd_preset=dsd_preset)
 
-    trk.title = probed.title
-    trk.artist = probed.artist
-    trk.album = probed.album
-    trk.album_artist = probed.album_artist
-    trk.composer = probed.composer
-    trk.songwriter = probed.songwriter
-    trk.arranger = probed.arranger
-    trk.isrc = probed.isrc
-    trk.year = probed.year
-    trk.genre = probed.genre
-    trk.source_path = path
-    return trk
+    channel_data, _ = modulate_pcm_to_dsd(samples, sdm_order=sdm_order, sdm_dither=sdm_dither, dsd_preset=dsd_preset)
+    return DsdTrack(
+        title=probed.title,
+        channels=probed.channels,
+        sample_rate=2822400,
+        sample_count=len(channel_data[0]) * 8,
+        channel_data=channel_data,
+        artist=probed.artist,
+        album=probed.album,
+        album_artist=probed.album_artist,
+        composer=probed.composer,
+        songwriter=probed.songwriter,
+        arranger=probed.arranger,
+        isrc=probed.isrc,
+        year=probed.year,
+        genre=probed.genre,
+        source_path=path,
+        start_sec=start_sec,
+        end_sec=end_sec,
+        pregap_sec=probed.pregap_sec,
+    )
 
 
 def probe_cue_tracks(cue_path: str) -> List[DsdTrack]:
@@ -880,6 +1032,7 @@ def probe_cue_tracks(cue_path: str) -> List[DsdTrack]:
                 source_path=sp.file_path,
                 start_sec=sp.start_sec,
                 end_sec=sp.end_sec,
+                pregap_sec=sp.pregap_sec,
             )
         )
     return tracks
@@ -899,17 +1052,39 @@ def probe_dsd_track(path: str) -> DsdTrack:
     raise ValueError(f"Unsupported file extension '{ext}'. Use .dsf, .dff, .wv, .flac, .wav, or .cue.")
 
 
-def load_dsd_track(path: str, start_sec: float = 0.0, end_sec: Optional[float] = None) -> DsdTrack:
+def load_dsd_track(
+    path: str,
+    start_sec: float = 0.0,
+    end_sec: Optional[float] = None,
+    sdm_order: str = "5th",
+    sdm_dither: str = "tpdf",
+    dsd_preset: str = "balanced",
+) -> DsdTrack:
     ext = os.path.splitext(path)[1].lower()
     if ext in (".flac", ".wav"):
-        trk = _read_pcm(path, start_sec=start_sec, end_sec=end_sec)
+        trk = _read_pcm(
+            path,
+            start_sec=start_sec,
+            end_sec=end_sec,
+            sdm_order=sdm_order,
+            sdm_dither=sdm_dither,
+            dsd_preset=dsd_preset,
+        )
         trk.source_path = path
         return trk
 
-    # Check if high-rate DSD (DSD128/256/512) -> automatically downsample to DSD64 via 5th-order SDM
+    # Check if high-rate DSD (DSD128/256/512) -> automatically downsample to DSD64 via selectable SDM & preset
     probed = probe_dsd_track(path)
     if probed.sample_rate > 2822400:
-        return _downsample_high_dsd_to_dsd64(path, probed, start_sec=start_sec, end_sec=end_sec)
+        return _downsample_high_dsd_to_dsd64(
+            path,
+            probed,
+            start_sec=start_sec,
+            end_sec=end_sec,
+            sdm_order=sdm_order,
+            sdm_dither=sdm_dither,
+            dsd_preset=dsd_preset,
+        )
 
     if ext == ".dsf":
         trk = _read_dsf(path)

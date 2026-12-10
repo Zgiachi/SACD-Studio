@@ -13,9 +13,10 @@ import shutil
 import sys
 import threading
 import tkinter as tk
+import webbrowser
 from dataclasses import dataclass
 from tkinter import filedialog, messagebox, ttk
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 import customtkinter as ctk
 from PIL import Image
@@ -25,9 +26,13 @@ try:
 except ImportError:
     windnd = None
 
+from audio_player import QuickAuditionPlayer
 from dsd_reader import DsdTrack, probe_cue_tracks, probe_dsd_track
 from sacd_builder import BuildCancelledError, GENRE_CHOICES, build_sacd_iso
+from sacd_editor import convert_2064_to_2048_iso, patch_sacd_iso_metadata
 from sacd_extractor import (
+    DEFAULT_FILENAME_TEMPLATE,
+    FILENAME_TEMPLATE_PRESETS,
     ExtractCancelledError,
     SacdAreaInfo,
     SacdDiscInfo,
@@ -36,9 +41,18 @@ from sacd_extractor import (
     find_cover_art_near,
     format_iso_info_report,
     inspect_sacd_iso,
+    scan_sacd_area_loudness,
     verify_sacd_iso,
 )
 from sacd_reauthor import reauthor_sacd_iso
+from tools_manager import (
+    APP_VERSION,
+    check_for_github_update,
+    check_tools_status,
+    download_ffmpeg_windows,
+    load_settings,
+    save_settings,
+)
 
 SUPPORTED_INPUT_EXTS = (".dsf", ".dff", ".wv", ".flac", ".wav", ".cue")
 
@@ -70,6 +84,10 @@ PCM_GAIN_MAP = {"+0 dB": 0.0, "+3 dB": 3.0, "+6 dB": 6.0}
 PCM_LPF_MAP = {"24 kHz": 24000, "30 kHz": 30000, "40 kHz": 40000, "Off": None}
 PCM_RATE_MAP = {"88.2 kHz": 88200, "176.4 kHz": 176400, "44.1 kHz": 44100, "96 kHz": 96000}
 EXT_FMT_MAP = {"DSF (.dsf)": "dsf", "DFF (.dff)": "dff", "WV (.wv)": "wv", "FLAC (24-bit)": "flac", "WAV (24-bit)": "wav"}
+PCM_LIMITER_MAP = {"Off": "off", "-0.1 dBFS Limiter": "limiter", "Auto-Safe Gain": "auto_safe"}
+SDM_ORDER_GUI_MAP = {"5th-Order CRFB": "5th", "5th-Order Gentle": "5th_gentle", "7th-Order CRFB": "7th"}
+SDM_DITHER_GUI_MAP = {"TPDF": "tpdf", "RPDF": "rpdf", "Shaped TPDF": "shaped", "None": "none"}
+DSD_PRESET_GUI_MAP = {"Balanced (SoXR)": "balanced", "Archival (Max)": "archival", "Fast": "fast"}
 
 
 @dataclass
@@ -121,7 +139,7 @@ class EditTrackDialog(ctk.CTkToplevel):
     def __init__(self, parent, entry: TrackEntry):
         super().__init__(parent)
         self.title("Edit Track Metadata")
-        self.geometry("490x395")
+        self.geometry("490x440")
         self.resizable(False, False)
         self.configure(fg_color=BG_APP)
         self.transient(parent)
@@ -142,6 +160,9 @@ class EditTrackDialog(ctk.CTkToplevel):
         self.var_songwriter = tk.StringVar(value=entry.track.songwriter)
         self.var_arranger = tk.StringVar(value=entry.track.arranger)
         self.var_isrc = tk.StringVar(value=entry.track.isrc)
+        pg_val = float(getattr(entry.track, "pregap_sec", 0.0) or 0.0)
+        pg_str = f"{pg_val:.2f}".rstrip("0").rstrip(".") if pg_val > 0 else "0"
+        self.var_pregap = tk.StringVar(value=pg_str)
 
         for idx, (label, var, placeholder) in enumerate([
             ("Track Title", self.var_title, ""),
@@ -150,6 +171,7 @@ class EditTrackDialog(ctk.CTkToplevel):
             ("Songwriter", self.var_songwriter, "SACDTTxt (0x03)"),
             ("Arranger", self.var_arranger, "SACDTTxt (0x05)"),
             ("ISRC Code", self.var_isrc, "12 chars, e.g. USRC17607839"),
+            ("Pre-Gap (s)", self.var_pregap, "Silence before INDEX 01, e.g. 2.0"),
         ], start=1):
             row_f = ctk.CTkFrame(card, fg_color="transparent")
             row_f.grid(row=idx, column=0, sticky="ew", padx=16, pady=4)
@@ -163,7 +185,7 @@ class EditTrackDialog(ctk.CTkToplevel):
             ).grid(row=0, column=1, sticky="ew")
 
         btns = ctk.CTkFrame(card, fg_color="transparent")
-        btns.grid(row=7, column=0, sticky="e", padx=16, pady=(14, 14))
+        btns.grid(row=8, column=0, sticky="e", padx=16, pady=(14, 14))
         ctk.CTkButton(
             btns, text="Cancel", width=88, height=32, corner_radius=8, fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER, command=self.destroy
         ).pack(side="left", padx=(0, 8))
@@ -177,6 +199,10 @@ class EditTrackDialog(ctk.CTkToplevel):
 
     def _on_save(self):
         isrc_clean = "".join(c for c in self.var_isrc.get().strip().upper() if c.isalnum())[:12]
+        try:
+            pregap = max(0.0, float(self.var_pregap.get().strip() or "0"))
+        except ValueError:
+            pregap = 0.0
         self.result = (
             self.var_title.get().strip(),
             self.var_artist.get().strip(),
@@ -184,8 +210,574 @@ class EditTrackDialog(ctk.CTkToplevel):
             self.var_songwriter.get().strip(),
             self.var_arranger.get().strip(),
             isrc_clean,
+            pregap,
         )
         self.destroy()
+
+
+class ToolsSettingsDialog(ctk.CTkToplevel):
+    def __init__(self, parent, app_ref):
+        super().__init__(parent)
+        self.app_ref = app_ref
+        self.title(f"Tools, Settings & Updates — SACD Studio v{APP_VERSION}")
+        self.geometry("760x620")
+        self.minsize(680, 560)
+        self.configure(fg_color=BG_APP)
+        self.transient(parent)
+        self.grab_set()
+        self.dl_cancel = threading.Event()
+        self.downloading = False
+        self._release_url = ""
+
+        root = ctk.CTkFrame(self, fg_color="transparent")
+        root.pack(fill="both", expand=True, padx=16, pady=16)
+        root.columnconfigure(0, weight=1)
+        root.rowconfigure(1, weight=1)
+
+        # Header
+        hdr = ctk.CTkFrame(root, fg_color="transparent")
+        hdr.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        hdr.columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            hdr, text=f"SACD Studio v{APP_VERSION} — Portable Toolchain & Preferences",
+            font=ctk.CTkFont(family="Segoe UI", size=16, weight="bold"), text_color=TEXT_MAIN,
+        ).grid(row=0, column=0, sticky="w")
+
+        # Tool Diagnostics Card
+        tools_card = ctk.CTkFrame(root, fg_color=BG_CARD, border_color=BORDER, border_width=1, corner_radius=12)
+        tools_card.grid(row=1, column=0, sticky="nsew", pady=(0, 10))
+        tools_card.columnconfigure(0, weight=1)
+        tools_card.rowconfigure(1, weight=1)
+
+        t_top = ctk.CTkFrame(tools_card, fg_color="transparent")
+        t_top.grid(row=0, column=0, sticky="ew", padx=14, pady=(10, 6))
+        t_top.columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            t_top, text="External Binaries & Native Libraries",
+            font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"), text_color=TEXT_MAIN,
+        ).grid(row=0, column=0, sticky="w")
+        ctk.CTkButton(
+            t_top, text="Refresh", width=78, height=28, corner_radius=8,
+            fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER, command=self._refresh_tools,
+        ).grid(row=0, column=1, padx=(0, 6))
+        self.btn_dl_ffmpeg = ctk.CTkButton(
+            t_top, text="Download FFmpeg (Win)", width=155, height=28, corner_radius=8,
+            fg_color=ACCENT, hover_color=ACCENT_HOVER, command=self._start_ffmpeg_download,
+        )
+        self.btn_dl_ffmpeg.grid(row=0, column=2)
+
+        tcols = ("tool", "desc", "status", "path")
+        self.tools_tree = ttk.Treeview(tools_card, columns=tcols, show="headings", height=7, selectmode="browse", style="Studio.Treeview")
+        self.tools_tree.heading("tool", text="Tool")
+        self.tools_tree.heading("desc", text="Role")
+        self.tools_tree.heading("status", text="Status")
+        self.tools_tree.heading("path", text="Resolved Path")
+        self.tools_tree.column("tool", width=80, minwidth=70, stretch=False)
+        self.tools_tree.column("desc", width=215, minwidth=150)
+        self.tools_tree.column("status", width=165, minwidth=110, stretch=False)
+        self.tools_tree.column("path", width=240, minwidth=140)
+        self.tools_tree.tag_configure("odd", background=BG_TABLE)
+        self.tools_tree.tag_configure("even", background=BG_TABLE_ALT)
+        self.tools_tree.grid(row=1, column=0, sticky="nsew", padx=14, pady=(0, 6))
+
+        dl_row = ctk.CTkFrame(tools_card, fg_color="transparent")
+        dl_row.grid(row=2, column=0, sticky="ew", padx=14, pady=(0, 10))
+        dl_row.columnconfigure(0, weight=1)
+        self.var_dl_status = tk.StringVar(value="Ready.")
+        self.dl_prog = ctk.CTkProgressBar(dl_row, height=8, corner_radius=4, fg_color=BG_INPUT, progress_color=ACCENT)
+        self.dl_prog.set(0)
+        self.dl_prog.grid(row=0, column=0, sticky="ew", padx=(0, 10))
+        ctk.CTkLabel(
+            dl_row, textvariable=self.var_dl_status, font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_MUTED,
+        ).grid(row=0, column=1, sticky="e")
+
+        # Portable Settings Card
+        cfg_card = ctk.CTkFrame(root, fg_color=BG_CARD, border_color=BORDER, border_width=1, corner_radius=12)
+        cfg_card.grid(row=2, column=0, sticky="ew", pady=(0, 10))
+        cfg_card.columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(
+            cfg_card, text="Portable Preferences (settings.json)",
+            font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"), text_color=TEXT_MAIN,
+        ).grid(row=0, column=0, columnspan=3, sticky="w", padx=14, pady=(10, 6))
+
+        s = load_settings()
+        self.var_custom_ffmpeg = tk.StringVar(value=s.get("custom_ffmpeg_dir", ""))
+        self.var_def_limiter = tk.StringVar(value=s.get("default_limiter", "-0.1 dBFS Limiter"))
+        self.var_def_template = tk.StringVar(value=s.get("default_filename_template", DEFAULT_FILENAME_TEMPLATE))
+        self.var_def_rg = tk.BooleanVar(value=bool(s.get("default_replaygain", False)))
+        self.var_startup_upd = tk.BooleanVar(value=bool(s.get("check_updates_on_start", False)))
+
+        ctk.CTkLabel(cfg_card, text="FFmpeg Folder (optional)", width=155, anchor="w", font=ctk.CTkFont(family="Segoe UI", size=12), text_color=TEXT_MUTED).grid(row=1, column=0, sticky="w", padx=14, pady=4)
+        ctk.CTkEntry(
+            cfg_card, textvariable=self.var_custom_ffmpeg, placeholder_text="Leave empty to use bin/ or system PATH",
+            height=30, corner_radius=8, fg_color=BG_INPUT, border_color=BORDER, text_color=TEXT_MAIN,
+        ).grid(row=1, column=1, sticky="ew", pady=4)
+        ctk.CTkButton(
+            cfg_card, text="Browse", width=72, height=30, corner_radius=8,
+            fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER, command=self._browse_ffmpeg_dir,
+        ).grid(row=1, column=2, padx=(6, 14), pady=4)
+
+        ctk.CTkLabel(cfg_card, text="Default Clip Guard", width=155, anchor="w", font=ctk.CTkFont(family="Segoe UI", size=12), text_color=TEXT_MUTED).grid(row=2, column=0, sticky="w", padx=14, pady=4)
+        ctk.CTkOptionMenu(
+            cfg_card, variable=self.var_def_limiter, values=list(PCM_LIMITER_MAP.keys()),
+            width=185, height=30, corner_radius=8, fg_color=BG_INPUT, button_color=BTN_SEC, button_hover_color=BTN_SEC_HOVER,
+        ).grid(row=2, column=1, sticky="w", pady=4)
+
+        ctk.CTkLabel(cfg_card, text="Filename Template", width=155, anchor="w", font=ctk.CTkFont(family="Segoe UI", size=12), text_color=TEXT_MUTED).grid(row=3, column=0, sticky="w", padx=14, pady=4)
+        ctk.CTkComboBox(
+            cfg_card, variable=self.var_def_template, values=FILENAME_TEMPLATE_PRESETS,
+            height=30, corner_radius=8, fg_color=BG_INPUT, border_color=BORDER, button_color=BTN_SEC, button_hover_color=BTN_SEC_HOVER,
+        ).grid(row=3, column=1, columnspan=2, sticky="ew", padx=(0, 14), pady=4)
+
+        chk_row = ctk.CTkFrame(cfg_card, fg_color="transparent")
+        chk_row.grid(row=4, column=0, columnspan=3, sticky="ew", padx=14, pady=(4, 10))
+        ctk.CTkCheckBox(
+            chk_row, text="Tag ReplayGain 2.0 by default", variable=self.var_def_rg,
+            font=ctk.CTkFont(family="Segoe UI", size=12), text_color=TEXT_MUTED, fg_color=ACCENT, hover_color=ACCENT_HOVER,
+        ).pack(side="left", padx=(0, 16))
+        ctk.CTkCheckBox(
+            chk_row, text="Check GitHub for updates on startup", variable=self.var_startup_upd,
+            font=ctk.CTkFont(family="Segoe UI", size=12), text_color=TEXT_MUTED, fg_color=ACCENT, hover_color=ACCENT_HOVER,
+        ).pack(side="left")
+
+        # Bottom Updates & Save bar
+        btm = ctk.CTkFrame(root, fg_color="transparent")
+        btm.grid(row=3, column=0, sticky="ew")
+        btm.columnconfigure(1, weight=1)
+        self.btn_check_upd = ctk.CTkButton(
+            btm, text="Check for Updates", width=138, height=32, corner_radius=8,
+            fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER, command=self._check_updates,
+        )
+        self.btn_check_upd.grid(row=0, column=0, padx=(0, 8))
+        self.var_upd_status = tk.StringVar(value=f"Installed: v{APP_VERSION}")
+        ctk.CTkLabel(
+            btm, textvariable=self.var_upd_status, font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_MUTED, anchor="w",
+        ).grid(row=0, column=1, sticky="ew")
+        self.btn_open_rel = ctk.CTkButton(
+            btm, text="Open Release", width=108, height=32, corner_radius=8, state="disabled",
+            fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER, command=lambda: self._release_url and webbrowser.open(self._release_url),
+        )
+        self.btn_open_rel.grid(row=0, column=2, padx=(0, 8))
+        ctk.CTkButton(
+            btm, text="Close", width=78, height=32, corner_radius=8,
+            fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER, command=self._on_dialog_close,
+        ).grid(row=0, column=3, padx=(0, 8))
+        ctk.CTkButton(
+            btm, text="Save Settings", width=110, height=32, corner_radius=8,
+            fg_color=ACCENT, hover_color=ACCENT_HOVER, font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            command=self._save_and_close,
+        ).grid(row=0, column=4)
+
+        self.protocol("WM_DELETE_WINDOW", self._on_dialog_close)
+        self.bind("<Escape>", lambda _e: self._on_dialog_close())
+        self._refresh_tools()
+
+    def _on_dialog_close(self):
+        self.dl_cancel.set()
+        self.destroy()
+
+    def _refresh_tools(self):
+        for iid in self.tools_tree.get_children():
+            self.tools_tree.delete(iid)
+        for i, item in enumerate(check_tools_status()):
+            tag = "even" if i % 2 == 0 else "odd"
+            self.tools_tree.insert(
+                "", "end",
+                values=(item["name"], item["description"], item["status"], item["path"]),
+                tags=(tag,),
+            )
+
+    def _browse_ffmpeg_dir(self):
+        d = filedialog.askdirectory(title="Select folder containing ffmpeg / ffprobe / ffplay")
+        if d:
+            self.var_custom_ffmpeg.set(d)
+
+    def _start_ffmpeg_download(self):
+        if self.downloading:
+            return
+        self.downloading = True
+        self.dl_cancel.clear()
+        self.btn_dl_ffmpeg.configure(state="disabled")
+        self.dl_prog.set(0)
+        self.var_dl_status.set("Starting FFmpeg download...")
+
+        def worker():
+            try:
+                extracted = download_ffmpeg_windows(
+                    progress_cb=lambda cur, tot, msg: self.after(
+                        0, lambda c=cur, t=tot, m=msg: self._on_dl_prog(c, t, m)
+                    ),
+                    cancel_event=self.dl_cancel,
+                )
+                self.after(0, lambda e=extracted: self._on_dl_done(e))
+            except Exception as exc:
+                self.after(0, lambda m=str(exc): self._on_dl_err(m))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_dl_prog(self, cur, tot, msg):
+        if not self.winfo_exists():
+            return
+        self.dl_prog.set(min(1.0, max(0.0, cur / max(1, tot))))
+        self.var_dl_status.set(msg)
+
+    def _on_dl_done(self, extracted):
+        if not self.winfo_exists():
+            return
+        self.downloading = False
+        self.btn_dl_ffmpeg.configure(state="normal")
+        self.dl_prog.set(1.0)
+        self.var_dl_status.set(f"Installed {len(extracted)} binaries in bin/")
+        self._refresh_tools()
+
+    def _on_dl_err(self, msg):
+        if not self.winfo_exists():
+            return
+        self.downloading = False
+        self.btn_dl_ffmpeg.configure(state="normal")
+        self.var_dl_status.set("Download failed.")
+        if not self.dl_cancel.is_set():
+            messagebox.showerror("FFmpeg Download Failed", msg, parent=self)
+
+    def _check_updates(self):
+        self.btn_check_upd.configure(state="disabled")
+        self.var_upd_status.set("Checking GitHub Releases...")
+
+        def worker():
+            try:
+                info = check_for_github_update(APP_VERSION)
+                self.after(0, lambda res=info: self._on_upd_done(res))
+            except Exception as exc:
+                self.after(0, lambda m=str(exc): self._on_upd_err(m))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_upd_done(self, info: dict):
+        if not self.winfo_exists():
+            return
+        self.btn_check_upd.configure(state="normal")
+        self._release_url = str(info.get("release_url") or "")
+        if info.get("update_available"):
+            self.var_upd_status.set(f"Update available: {info.get('latest_version')} (current v{APP_VERSION})")
+            self.btn_open_rel.configure(state="normal")
+        else:
+            self.var_upd_status.set(f"Up to date — {info.get('latest_version')} (current v{APP_VERSION})")
+            if self._release_url:
+                self.btn_open_rel.configure(state="normal")
+
+    def _on_upd_err(self, msg: str):
+        if not self.winfo_exists():
+            return
+        self.btn_check_upd.configure(state="normal")
+        self.var_upd_status.set(msg)
+
+    def _save_and_close(self):
+        s = load_settings()
+        s.update(
+            {
+                "custom_ffmpeg_dir": self.var_custom_ffmpeg.get().strip(),
+                "default_limiter": self.var_def_limiter.get().strip(),
+                "default_filename_template": self.var_def_template.get().strip() or DEFAULT_FILENAME_TEMPLATE,
+                "default_replaygain": bool(self.var_def_rg.get()),
+                "check_updates_on_start": bool(self.var_startup_upd.get()),
+            }
+        )
+        save_settings(s)
+        self.app_ref.settings = s
+        self.app_ref.var_ext_limiter.set(s["default_limiter"])
+        self.app_ref.var_ext_template.set(s["default_filename_template"])
+        self.app_ref.var_ext_rg.set(s["default_replaygain"])
+        self._refresh_tools()
+        self.destroy()
+
+
+class EditIsoMetadataDialog(ctk.CTkToplevel):
+    def __init__(self, parent, disc: SacdDiscInfo):
+        super().__init__(parent)
+        self.disc = disc
+        self.result: Optional[SacdDiscInfo] = None
+        self.title(f"Edit ISO Metadata In-Place — {os.path.basename(disc.iso_path)}")
+        self.geometry("820x660")
+        self.minsize(720, 580)
+        self.configure(fg_color=BG_APP)
+        self.transient(parent)
+        self.grab_set()
+
+        # Deep copy editable per-area track metadata dicts
+        self.track_buffers: Dict[int, List[dict]] = {}
+        for a_idx, area in enumerate(disc.areas):
+            self.track_buffers[a_idx] = [
+                {
+                    "title": t.title,
+                    "performer": t.performer,
+                    "composer": t.composer,
+                    "songwriter": t.songwriter,
+                    "arranger": t.arranger,
+                    "isrc": t.isrc,
+                }
+                for t in area.tracks
+            ]
+        self.cur_area_idx = 0
+        self.cur_trk_idx = 0 if (disc.areas and disc.areas[0].tracks) else -1
+
+        root = ctk.CTkFrame(self, fg_color="transparent")
+        root.pack(fill="both", expand=True, padx=16, pady=16)
+        root.columnconfigure(0, weight=1)
+        root.rowconfigure(1, weight=1)
+
+        # Disc Info Card
+        disc_card = ctk.CTkFrame(root, fg_color=BG_CARD, border_color=BORDER, border_width=1, corner_radius=12)
+        disc_card.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        disc_card.columnconfigure((1, 3), weight=1)
+
+        ctk.CTkLabel(
+            disc_card, text="Disc Metadata (SACDMTOC & SACDText)",
+            font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"), text_color=TEXT_MAIN,
+        ).grid(row=0, column=0, columnspan=4, sticky="w", padx=14, pady=(10, 6))
+
+        self.var_title = tk.StringVar(value=disc.album_title)
+        self.var_artist = tk.StringVar(value=disc.album_artist)
+        self.var_catalog = tk.StringVar(value=disc.catalog)
+        self.var_year = tk.StringVar(value=str(disc.year or 2026))
+        self.var_genre = tk.StringVar(value=disc.genre if disc.genre in GENRE_CHOICES else GENRE_CHOICES[0])
+        self.var_publisher = tk.StringVar(value=disc.publisher)
+        self.var_copyright = tk.StringVar(value=disc.copyright_str)
+        self.var_cover = tk.StringVar(value="")
+
+        def _lbl(r, c, txt):
+            ctk.CTkLabel(disc_card, text=txt, width=76, anchor="w", font=ctk.CTkFont(family="Segoe UI", size=12), text_color=TEXT_MUTED).grid(row=r, column=c, sticky="w", padx=(14 if c == 0 else 8, 4), pady=4)
+
+        _lbl(1, 0, "Album Title")
+        ctk.CTkEntry(disc_card, textvariable=self.var_title, height=30, corner_radius=8, fg_color=BG_INPUT, border_color=BORDER, text_color=TEXT_MAIN).grid(row=1, column=1, sticky="ew", padx=(0, 8), pady=4)
+        _lbl(1, 2, "Artist")
+        ctk.CTkEntry(disc_card, textvariable=self.var_artist, height=30, corner_radius=8, fg_color=BG_INPUT, border_color=BORDER, text_color=TEXT_MAIN).grid(row=1, column=3, sticky="ew", padx=(0, 14), pady=4)
+
+        _lbl(2, 0, "Catalog No.")
+        ctk.CTkEntry(disc_card, textvariable=self.var_catalog, height=30, corner_radius=8, fg_color=BG_INPUT, border_color=BORDER, text_color=TEXT_MAIN).grid(row=2, column=1, sticky="ew", padx=(0, 8), pady=4)
+        _lbl(2, 2, "Publisher")
+        ctk.CTkEntry(disc_card, textvariable=self.var_publisher, height=30, corner_radius=8, fg_color=BG_INPUT, border_color=BORDER, text_color=TEXT_MAIN).grid(row=2, column=3, sticky="ew", padx=(0, 14), pady=4)
+
+        _lbl(3, 0, "Year / Genre")
+        yg = ctk.CTkFrame(disc_card, fg_color="transparent")
+        yg.grid(row=3, column=1, sticky="ew", padx=(0, 8), pady=4)
+        yg.columnconfigure(1, weight=1)
+        ctk.CTkEntry(yg, textvariable=self.var_year, width=68, height=30, corner_radius=8, fg_color=BG_INPUT, border_color=BORDER, text_color=TEXT_MAIN).grid(row=0, column=0, padx=(0, 6))
+        ctk.CTkOptionMenu(yg, variable=self.var_genre, values=GENRE_CHOICES, height=30, corner_radius=8, fg_color=BG_INPUT, button_color=BTN_SEC, button_hover_color=BTN_SEC_HOVER).grid(row=0, column=1, sticky="ew")
+
+        _lbl(3, 2, "Copyright")
+        ctk.CTkEntry(disc_card, textvariable=self.var_copyright, height=30, corner_radius=8, fg_color=BG_INPUT, border_color=BORDER, text_color=TEXT_MAIN).grid(row=3, column=3, sticky="ew", padx=(0, 14), pady=4)
+
+        _lbl(4, 0, "Cover Art")
+        cov_row = ctk.CTkFrame(disc_card, fg_color="transparent")
+        cov_row.grid(row=4, column=1, columnspan=3, sticky="ew", padx=(0, 14), pady=(4, 10))
+        cov_row.columnconfigure(0, weight=1)
+        ctk.CTkEntry(cov_row, textvariable=self.var_cover, placeholder_text="Optional new Cover.jpg/.png saved beside ISO...", height=30, corner_radius=8, fg_color=BG_INPUT, border_color=BORDER, text_color=TEXT_MAIN).grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        ctk.CTkButton(cov_row, text="Browse", width=76, height=30, corner_radius=8, fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER, command=self._browse_cover).grid(row=0, column=1)
+
+        # Area & Track Card
+        trk_card = ctk.CTkFrame(root, fg_color=BG_CARD, border_color=BORDER, border_width=1, corner_radius=12)
+        trk_card.grid(row=1, column=0, sticky="nsew", pady=(0, 10))
+        trk_card.columnconfigure(0, weight=1)
+        trk_card.columnconfigure(1, weight=1)
+        trk_card.rowconfigure(1, weight=1)
+
+        t_hdr = ctk.CTkFrame(trk_card, fg_color="transparent")
+        t_hdr.grid(row=0, column=0, columnspan=2, sticky="ew", padx=14, pady=(10, 6))
+        t_hdr.columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            t_hdr, text="Track Metadata (SACD_IGL & SACDTTxt)",
+            font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"), text_color=TEXT_MAIN,
+        ).grid(row=0, column=0, sticky="w")
+        if len(disc.areas) > 1:
+            area_labels = [f"{i + 1}: {a.name} ({len(a.tracks)}t)" for i, a in enumerate(disc.areas)]
+            self.var_area_sel = tk.StringVar(value=area_labels[0])
+            ctk.CTkOptionMenu(
+                t_hdr, variable=self.var_area_sel, values=area_labels, width=180, height=28,
+                corner_radius=8, fg_color=BG_INPUT, button_color=BTN_SEC, button_hover_color=BTN_SEC_HOVER,
+                command=self._on_area_change,
+            ).grid(row=0, column=1, sticky="e")
+
+        cols = ("num", "title", "artist", "isrc")
+        self.meta_tree = ttk.Treeview(trk_card, columns=cols, show="headings", height=7, selectmode="browse", style="Studio.Treeview")
+        self.meta_tree.heading("num", text="#")
+        self.meta_tree.heading("title", text="Title")
+        self.meta_tree.heading("artist", text="Performer")
+        self.meta_tree.heading("isrc", text="ISRC")
+        self.meta_tree.column("num", width=34, anchor="center", stretch=False)
+        self.meta_tree.column("title", width=165, minwidth=110)
+        self.meta_tree.column("artist", width=110, minwidth=80)
+        self.meta_tree.column("isrc", width=105, anchor="center", stretch=False)
+        self.meta_tree.grid(row=1, column=0, sticky="nsew", padx=(14, 8), pady=(0, 12))
+        self.meta_tree.bind("<<TreeviewSelect>>", self._on_track_select)
+
+        edit_pane = ctk.CTkFrame(trk_card, fg_color="transparent")
+        edit_pane.grid(row=1, column=1, sticky="nsew", padx=(4, 14), pady=(0, 12))
+        edit_pane.columnconfigure(1, weight=1)
+
+        self.var_t_title = tk.StringVar()
+        self.var_t_artist = tk.StringVar()
+        self.var_t_composer = tk.StringVar()
+        self.var_t_songwriter = tk.StringVar()
+        self.var_t_arranger = tk.StringVar()
+        self.var_t_isrc = tk.StringVar()
+
+        for r, (lbl, v) in enumerate([
+            ("Title", self.var_t_title),
+            ("Performer", self.var_t_artist),
+            ("Composer", self.var_t_composer),
+            ("Songwriter", self.var_t_songwriter),
+            ("Arranger", self.var_t_arranger),
+            ("ISRC", self.var_t_isrc),
+        ]):
+            ctk.CTkLabel(edit_pane, text=lbl, width=80, anchor="w", font=ctk.CTkFont(family="Segoe UI", size=12), text_color=TEXT_MUTED).grid(row=r, column=0, sticky="w", pady=3)
+            ctk.CTkEntry(edit_pane, textvariable=v, height=28, corner_radius=8, fg_color=BG_INPUT, border_color=BORDER, text_color=TEXT_MAIN).grid(row=r, column=1, sticky="ew", pady=3)
+
+        ctk.CTkButton(
+            edit_pane, text="Apply Row Edits", width=120, height=28, corner_radius=8,
+            fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER, command=self._commit_current_track,
+        ).grid(row=6, column=1, sticky="e", pady=(6, 0))
+
+        # Bottom Save / Cancel bar
+        btm = ctk.CTkFrame(root, fg_color="transparent")
+        btm.grid(row=2, column=0, sticky="ew")
+        btm.columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            btm,
+            text=f"In-place edit ({disc.sector_size}B/sector; preserves audio & updates 2064B EDC automatically).",
+            font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_DIM, anchor="w",
+        ).grid(row=0, column=0, sticky="w")
+        ctk.CTkButton(
+            btm, text="Cancel", width=88, height=32, corner_radius=8,
+            fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER, command=self.destroy,
+        ).grid(row=0, column=1, padx=(0, 8))
+        self.btn_save = ctk.CTkButton(
+            btm, text="Save Changes In-Place", width=165, height=32, corner_radius=8,
+            fg_color=ACCENT, hover_color=ACCENT_HOVER, font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            command=self._save_inplace,
+        )
+        self.btn_save.grid(row=0, column=2)
+
+        self._refresh_track_table()
+        if self.cur_trk_idx >= 0:
+            self.meta_tree.selection_set("0")
+            self._load_track_fields(0)
+
+    def _browse_cover(self):
+        p = filedialog.askopenfilename(title="Select Cover Art", filetypes=[("Images", "*.jpg *.jpeg *.png *.webp *.bmp"), ("All", "*.*")])
+        if p:
+            self.var_cover.set(p)
+
+    def _commit_current_track(self):
+        if self.cur_trk_idx < 0 or self.cur_area_idx not in self.track_buffers:
+            return
+        rows = self.track_buffers[self.cur_area_idx]
+        if self.cur_trk_idx >= len(rows):
+            return
+        isrc_clean = "".join(c for c in self.var_t_isrc.get().strip().upper() if c.isalnum())[:12]
+        rows[self.cur_trk_idx] = {
+            "title": self.var_t_title.get().strip(),
+            "performer": self.var_t_artist.get().strip(),
+            "composer": self.var_t_composer.get().strip(),
+            "songwriter": self.var_t_songwriter.get().strip(),
+            "arranger": self.var_t_arranger.get().strip(),
+            "isrc": isrc_clean,
+        }
+        iid = str(self.cur_trk_idx)
+        if self.meta_tree.exists(iid):
+            d = rows[self.cur_trk_idx]
+            self.meta_tree.item(iid, values=(self.cur_trk_idx + 1, d["title"], d["performer"], d["isrc"]))
+
+    def _load_track_fields(self, trk_idx: int):
+        rows = self.track_buffers.get(self.cur_area_idx, [])
+        if trk_idx < 0 or trk_idx >= len(rows):
+            return
+        self.cur_trk_idx = trk_idx
+        d = rows[trk_idx]
+        self.var_t_title.set(d["title"])
+        self.var_t_artist.set(d["performer"])
+        self.var_t_composer.set(d["composer"])
+        self.var_t_songwriter.set(d["songwriter"])
+        self.var_t_arranger.set(d["arranger"])
+        self.var_t_isrc.set(d["isrc"])
+
+    def _refresh_track_table(self):
+        for iid in self.meta_tree.get_children():
+            self.meta_tree.delete(iid)
+        for i, d in enumerate(self.track_buffers.get(self.cur_area_idx, [])):
+            self.meta_tree.insert("", "end", iid=str(i), values=(i + 1, d["title"], d["performer"], d["isrc"]))
+
+    def _on_track_select(self, _evt=None):
+        sel = self.meta_tree.selection()
+        if not sel:
+            return
+        new_idx = int(sel[0])
+        if new_idx != self.cur_trk_idx:
+            self._commit_current_track()
+            self._load_track_fields(new_idx)
+
+    def _on_area_change(self, choice: str):
+        self._commit_current_track()
+        try:
+            self.cur_area_idx = max(0, int(choice.split(":")[0]) - 1)
+        except Exception:
+            self.cur_area_idx = 0
+        self.cur_trk_idx = -1
+        self._refresh_track_table()
+        if self.track_buffers.get(self.cur_area_idx):
+            self.meta_tree.selection_set("0")
+            self._load_track_fields(0)
+
+    def _save_inplace(self):
+        self._commit_current_track()
+        try:
+            year_val = int(self.var_year.get().strip() or "2026")
+        except ValueError:
+            messagebox.showerror("Invalid Year", "Please enter a valid numeric year.", parent=self)
+            return
+
+        if not messagebox.askyesno(
+            "Confirm In-Place ISO Edit",
+            f"Patch Scarlet Book metadata in-place in:\n{os.path.basename(self.disc.iso_path)}?\n\n"
+            "Audio sectors are untouched, and 2,064B sector EDC checksums will be updated automatically.",
+            parent=self,
+        ):
+            return
+
+        self.btn_save.configure(state="disabled")
+        kwargs = {
+            "iso_path": self.disc.iso_path,
+            "album_title": self.var_title.get().strip(),
+            "album_artist": self.var_artist.get().strip(),
+            "catalog": self.var_catalog.get().strip(),
+            "year": year_val,
+            "genre": self.var_genre.get().strip(),
+            "publisher": self.var_publisher.get().strip(),
+            "copyright_str": self.var_copyright.get().strip(),
+            "area_track_updates": self.track_buffers,
+            "cover_path": self.var_cover.get().strip() or None,
+        }
+
+        def worker():
+            try:
+                updated = patch_sacd_iso_metadata(**kwargs)
+                self.after(0, lambda d=updated: self._on_save_ok(d))
+            except Exception as exc:
+                self.after(0, lambda m=str(exc): self._on_save_err(m))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_save_ok(self, updated: SacdDiscInfo):
+        if not self.winfo_exists():
+            return
+        self.result = updated
+        self.destroy()
+
+    def _on_save_err(self, msg: str):
+        if not self.winfo_exists():
+            return
+        self.btn_save.configure(state="normal")
+        messagebox.showerror("ISO Metadata Patch Error", msg, parent=self)
 
 
 class SacdBuilderApp(ctk.CTk):
@@ -194,9 +786,11 @@ class SacdBuilderApp(ctk.CTk):
         ctk.set_appearance_mode("dark")
         ctk.set_default_color_theme("blue")
 
-        self.title("SACD Studio v1.10 — Mastering & Archival Suite")
-        self.geometry("1260x830")
-        self.minsize(1060, 710)
+        self.settings = load_settings()
+
+        self.title(f"SACD Studio v{APP_VERSION} — Mastering & Archival Suite")
+        self.geometry("1280x860")
+        self.minsize(1100, 760)
         self.configure(fg_color=BG_APP)
 
         ico = _find_icon_path()
@@ -225,6 +819,11 @@ class SacdBuilderApp(ctk.CTk):
         self.var_cover = tk.StringVar(value="")
         self.cover_ctk_img = None
         self.var_use_dst = tk.BooleanVar(value=False)
+        self.var_sdm_order = tk.StringVar(value=self.settings.get("default_sdm_order", "5th-Order CRFB"))
+        self.var_sdm_dither = tk.StringVar(value=self.settings.get("default_sdm_dither", "TPDF"))
+        self.var_dsd_preset = tk.StringVar(value=self.settings.get("default_dsd_preset", "Balanced (SoXR)"))
+        self.var_gapless = tk.BooleanVar(value=True)
+        self.var_crossfade = tk.StringVar(value="0.0")
         self.var_status = tk.StringVar(value="Ready — Drop files/folders/.cue/.sacdproj here, or click + Add Files.")
         self.var_summary = tk.StringVar(value="No areas  •  0 track(s)  •  00:00")
 
@@ -234,6 +833,8 @@ class SacdBuilderApp(ctk.CTk):
         self.extracting = False
         self.ext_cancel = threading.Event()
         self.last_ext_dir = ""
+        self.ext_loudness_map: dict = {}
+        self.ext_album_rg_info = ""
 
         self.var_ext_iso = tk.StringVar(value="")
         self.var_ext_outdir = tk.StringVar(value="")
@@ -242,7 +843,12 @@ class SacdBuilderApp(ctk.CTk):
         self.var_ext_rate = tk.StringVar(value="88.2 kHz")
         self.var_ext_gain = tk.StringVar(value="+6 dB")
         self.var_ext_lpf = tk.StringVar(value="30 kHz")
+        self.var_ext_limiter = tk.StringVar(value=self.settings.get("default_limiter", "-0.1 dBFS Limiter"))
+        self.var_ext_template = tk.StringVar(value=self.settings.get("default_filename_template", DEFAULT_FILENAME_TEMPLATE))
+        self.var_ext_rg = tk.BooleanVar(value=bool(self.settings.get("default_replaygain", False)))
         self.var_ext_cue = tk.BooleanVar(value=True)
+        self.var_ext_embed_cue = tk.BooleanVar(value=False)
+        self.var_ext_single_file = tk.BooleanVar(value=False)
         self.var_ext_info = tk.StringVar(value="Drop an SACD .iso file here or click Open SACD ISO...")
         self.var_ext_status = tk.StringVar(value="Ready.")
 
@@ -266,20 +872,34 @@ class SacdBuilderApp(ctk.CTk):
         self.batch_running = False
         self.batch_cancel = threading.Event()
         self.var_batch_dst = tk.BooleanVar(value=False)
+        self.var_batch_sdm = tk.StringVar(value="5th-Order CRFB")
+        self.var_batch_preset = tk.StringVar(value="Balanced (SoXR)")
         self.var_batch_fmt = tk.StringVar(value="DSF (.dsf)")
         self.var_batch_area = tk.StringVar(value="Auto")
         self.var_batch_rate = tk.StringVar(value="88.2 kHz")
         self.var_batch_gain = tk.StringVar(value="+6 dB")
         self.var_batch_lpf = tk.StringVar(value="30 kHz")
+        self.var_batch_limiter = tk.StringVar(value="-0.1 dBFS Limiter")
+        self.var_batch_rg = tk.BooleanVar(value=False)
         self.var_batch_cue = tk.BooleanVar(value=True)
         self.var_batch_shrink = tk.StringVar(value="DST Compress")
         self.var_batch_status = tk.StringVar(value="Ready — Queue multiple album folders or ISOs to process unattended.")
+
+        # Quick Audition Player state
+        self.audition_player = QuickAuditionPlayer()
+        self.var_play_status = tk.StringVar(value="Audition: Idle (select a track and click Play)")
+        self.var_play_time = tk.StringVar(value="00:00 / 00:00")
+        self._audition_seek_dragging = False
 
         self.current_view = "create"
 
         self._configure_treeview_style()
         self._build_layout()
         self._show_view("create")
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.after(250, self._poll_audition_ui)
+        if self.settings.get("check_updates_on_start", False):
+            self.after(2500, self._bg_startup_update_check)
 
         if windnd is not None:
             try:
@@ -384,7 +1004,7 @@ class SacdBuilderApp(ctk.CTk):
             brand, text="SACD Studio", font=ctk.CTkFont(family="Segoe UI", size=20, weight="bold"), text_color=TEXT_MAIN
         ).pack(anchor="w")
         ctk.CTkLabel(
-            brand, text="v1.10 • Mastering Suite", font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"), text_color=BADGE_FG
+            brand, text=f"v{APP_VERSION} • Mastering Suite", font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"), text_color=BADGE_FG
         ).pack(anchor="w", pady=(2, 0))
 
         ctk.CTkLabel(
@@ -419,11 +1039,11 @@ class SacdBuilderApp(ctk.CTk):
         )
         self.nav_batch.grid(row=5, column=0, sticky="ew", padx=12, pady=3)
 
-        # Clean Project section at bottom of sidebar
+        # Clean Project & Tools section at bottom of sidebar
         proj_box = ctk.CTkFrame(sidebar, fg_color="transparent")
         proj_box.grid(row=7, column=0, sticky="ew", padx=12, pady=(0, 18))
         ctk.CTkLabel(
-            proj_box, text="PROJECT", font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"), text_color=TEXT_DIM
+            proj_box, text="PROJECT & SUITE", font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"), text_color=TEXT_DIM
         ).pack(anchor="w", padx=6, pady=(0, 6))
         ctk.CTkButton(
             proj_box, text="  Open Project...", anchor="w", height=32, corner_radius=8,
@@ -435,8 +1055,14 @@ class SacdBuilderApp(ctk.CTk):
             fg_color="transparent", hover_color=BTN_SEC, text_color=TEXT_MUTED,
             font=ctk.CTkFont(family="Segoe UI", size=12), command=self._save_project,
         ).pack(fill="x", pady=2)
+        ctk.CTkButton(
+            proj_box, text="  ⚙  Tools & Settings...", anchor="w", height=32, corner_radius=8,
+            fg_color="transparent", hover_color=BTN_SEC, text_color=BADGE_FG,
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"), command=self._open_tools_settings,
+        ).pack(fill="x", pady=(6, 0))
 
         # --- Content Container ---
+        self._audition_ui_refs: List[dict] = []
         self.content = ctk.CTkFrame(self, fg_color=BG_APP, corner_radius=0)
         self.content.grid(row=0, column=1, sticky="nsew")
         self.content.columnconfigure(0, weight=1)
@@ -446,6 +1072,134 @@ class SacdBuilderApp(ctk.CTk):
         self.view_extract = self._build_extract_view(self.content)
         self.view_inspect = self._build_inspect_view(self.content)
         self.view_batch = self._build_batch_view(self.content)
+
+    def _on_close(self):
+        try:
+            self.build_cancel.set()
+            self.ext_cancel.set()
+            self.insp_cancel.set()
+            self.batch_cancel.set()
+            self.audition_player.cleanup()
+        except Exception:
+            pass
+        self.destroy()
+
+    def _open_tools_settings(self):
+        ToolsSettingsDialog(self, self)
+
+    def _bg_startup_update_check(self):
+        def worker():
+            try:
+                info = check_for_github_update(APP_VERSION)
+                if info.get("update_available") and self.winfo_exists():
+                    self.after(
+                        0,
+                        lambda ver=info.get("latest_version"), url=info.get("release_url"): self._notify_update_available(ver, url),
+                    )
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _notify_update_available(self, ver, url):
+        if not self.winfo_exists():
+            return
+        msg = f"Update {ver} is available (installed v{APP_VERSION})."
+        self.var_status.set(msg)
+        if url and messagebox.askyesno("SACD Studio Update Available", f"{msg}\n\nOpen GitHub Releases page now?"):
+            webbrowser.open(url)
+
+    def _build_audition_bar(self, parent) -> ctk.CTkFrame:
+        bar = ctk.CTkFrame(parent, fg_color=BG_CARD, border_color=BORDER, border_width=1, corner_radius=10)
+        bar.columnconfigure(2, weight=1)
+
+        btn_play = ctk.CTkButton(
+            bar, text="▶", width=36, height=28, corner_radius=8,
+            fg_color=ACCENT, hover_color=ACCENT_HOVER, font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            command=self._audition_play_pause,
+        )
+        btn_play.grid(row=0, column=0, padx=(10, 4), pady=6)
+
+        btn_stop = ctk.CTkButton(
+            bar, text="■", width=32, height=28, corner_radius=8,
+            fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER, font=ctk.CTkFont(family="Segoe UI", size=11),
+            command=self._audition_stop,
+        )
+        btn_stop.grid(row=0, column=1, padx=(0, 8), pady=6)
+
+        slider = ctk.CTkSlider(
+            bar, from_=0.0, to=1.0, height=14, progress_color=ACCENT, fg_color=BG_INPUT,
+            button_color=TEXT_MAIN, button_hover_color=BADGE_FG,
+        )
+        slider.set(0.0)
+        slider.grid(row=0, column=2, sticky="ew", padx=(0, 10), pady=6)
+        slider.bind("<ButtonPress-1>", lambda _e: self._on_audition_drag_start())
+        slider.bind("<ButtonRelease-1>", lambda _e, s=slider: self._on_audition_seek(s))
+
+        ctk.CTkLabel(
+            bar, textvariable=self.var_play_time, width=92, anchor="e",
+            font=ctk.CTkFont(family="Consolas", size=11), text_color=TEXT_MUTED,
+        ).grid(row=0, column=3, padx=(0, 10), pady=6)
+
+        ctk.CTkLabel(
+            bar, textvariable=self.var_play_status, width=270, anchor="e",
+            font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_DIM,
+        ).grid(row=0, column=4, padx=(0, 12), pady=6)
+
+        self._audition_ui_refs.append({"play_btn": btn_play, "slider": slider})
+        return bar
+
+    def _on_audition_drag_start(self):
+        self._audition_seek_dragging = True
+
+    def _on_audition_seek(self, slider: ctk.CTkSlider):
+        self._audition_seek_dragging = False
+        _pos, dur, _state, _lbl = self.audition_player.get_status()
+        if dur > 0:
+            self.audition_player.seek(float(slider.get()) * dur)
+
+    def _audition_play_pause(self):
+        _pos, _dur, state, _lbl = self.audition_player.get_status()
+        if state in ("playing", "paused"):
+            self.audition_player.pause_or_resume()
+            return
+        if self.current_view == "inspect":
+            self._play_selected_insp_track()
+        else:
+            self._play_selected_ext_track()
+
+    def _audition_stop(self):
+        self.audition_player.stop()
+        self.var_play_status.set("Audition: Stopped")
+
+    def _poll_audition_ui(self):
+        if not self.winfo_exists():
+            return
+        try:
+            pos, dur, state, lbl = self.audition_player.get_status()
+            if state == "loading":
+                self.var_play_status.set(f"Rendering audition: {lbl}...")
+                self.var_play_time.set("--:-- / --:--")
+            elif state in ("playing", "paused"):
+                tag = "Playing" if state == "playing" else "Paused"
+                self.var_play_status.set(f"{tag}: {lbl}")
+                self.var_play_time.set(f"{_fmt_duration(pos)} / {_fmt_duration(dur)}")
+                if not self._audition_seek_dragging and dur > 0:
+                    frac = max(0.0, min(1.0, pos / dur))
+                    for ref in self._audition_ui_refs:
+                        ref["slider"].set(frac)
+            else:
+                if dur > 0 and self.var_play_status.get().startswith(("Playing:", "Paused:", "Rendering")):
+                    self.var_play_status.set("Audition: Idle")
+                    self.var_play_time.set(f"00:00 / {_fmt_duration(dur)}")
+                    for ref in self._audition_ui_refs:
+                        ref["slider"].set(0.0)
+            btn_txt = "❚❚" if state == "playing" else "▶"
+            for ref in self._audition_ui_refs:
+                ref["play_btn"].configure(text=btn_txt)
+        except Exception:
+            pass
+        self.after(250, self._poll_audition_ui)
 
     def _show_view(self, name: str):
         self.current_view = name
@@ -667,14 +1421,43 @@ class SacdBuilderApp(ctk.CTk):
             height=30, corner_radius=8, fg_color=BG_INPUT, border_color=BORDER, text_color=TEXT_MAIN,
         ).grid(row=0, column=1, sticky="ew")
 
+        opts_top = ctk.CTkFrame(out_card, fg_color="transparent")
+        opts_top.grid(row=3, column=0, sticky="ew", padx=16, pady=(5, 3))
         ctk.CTkSwitch(
-            out_card, text="DST Lossless Compression (smaller ISO, slower encode)",
-            variable=self.var_use_dst, progress_color=ACCENT, button_color=TEXT_MAIN,
+            opts_top, text="DST Lossless", variable=self.var_use_dst,
+            progress_color=ACCENT, button_color=TEXT_MAIN,
             font=ctk.CTkFont(family="Segoe UI", size=12), text_color=TEXT_MUTED,
-        ).grid(row=3, column=0, sticky="w", padx=16, pady=(6, 6))
+        ).pack(side="left", padx=(0, 14))
+        ctk.CTkSwitch(
+            opts_top, text="Gapless", variable=self.var_gapless,
+            progress_color=ACCENT, button_color=TEXT_MAIN,
+            font=ctk.CTkFont(family="Segoe UI", size=12), text_color=TEXT_MUTED,
+        ).pack(side="left", padx=(0, 14))
+        ctk.CTkLabel(
+            opts_top, text="Xfade(s):", font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_MUTED,
+        ).pack(side="left", padx=(0, 4))
+        ctk.CTkEntry(
+            opts_top, textvariable=self.var_crossfade, width=48, height=26, corner_radius=6,
+            fg_color=BG_INPUT, border_color=BORDER, text_color=TEXT_MAIN,
+        ).pack(side="left")
+
+        dsp_row = ctk.CTkFrame(out_card, fg_color="transparent")
+        dsp_row.grid(row=4, column=0, sticky="ew", padx=16, pady=(2, 6))
+        ctk.CTkOptionMenu(
+            dsp_row, values=list(SDM_ORDER_GUI_MAP.keys()), variable=self.var_sdm_order,
+            width=136, height=26, corner_radius=6, fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
+        ).pack(side="left", padx=(0, 6))
+        ctk.CTkOptionMenu(
+            dsp_row, values=list(SDM_DITHER_GUI_MAP.keys()), variable=self.var_sdm_dither,
+            width=102, height=26, corner_radius=6, fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
+        ).pack(side="left", padx=(0, 6))
+        ctk.CTkOptionMenu(
+            dsp_row, values=list(DSD_PRESET_GUI_MAP.keys()), variable=self.var_dsd_preset,
+            width=128, height=26, corner_radius=6, fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
+        ).pack(side="left")
 
         build_row = ctk.CTkFrame(out_card, fg_color="transparent")
-        build_row.grid(row=4, column=0, sticky="ew", padx=16, pady=(2, 4))
+        build_row.grid(row=5, column=0, sticky="ew", padx=16, pady=(2, 4))
         build_row.columnconfigure(0, weight=1)
 
         self.progress = ctk.CTkProgressBar(build_row, height=10, corner_radius=5, fg_color=BG_INPUT, progress_color=ACCENT)
@@ -705,7 +1488,7 @@ class SacdBuilderApp(ctk.CTk):
         ctk.CTkLabel(
             out_card, textvariable=self.var_status, font=ctk.CTkFont(family="Segoe UI", size=11),
             text_color=TEXT_MUTED, anchor="w",
-        ).grid(row=5, column=0, sticky="ew", padx=16, pady=(0, 10))
+        ).grid(row=6, column=0, sticky="ew", padx=16, pady=(0, 10))
 
         return page
 
@@ -770,31 +1553,43 @@ class SacdBuilderApp(ctk.CTk):
         sel_btns = ctk.CTkFrame(tbar, fg_color="transparent")
         sel_btns.grid(row=0, column=2, sticky="e")
         ctk.CTkButton(
-            sel_btns, text="Select All", width=84, height=30, corner_radius=8,
+            sel_btns, text="▶ Play Track", width=96, height=30, corner_radius=8,
+            fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER, font=ctk.CTkFont(family="Segoe UI", size=12),
+            command=self._play_selected_ext_track,
+        ).pack(side="left", padx=(0, 6))
+        self.btn_ext_scan = ctk.CTkButton(
+            sel_btns, text="Scan LUFS / Peak", width=132, height=30, corner_radius=8,
+            fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER, font=ctk.CTkFont(family="Segoe UI", size=12),
+            command=self._start_ext_loudness_scan,
+        )
+        self.btn_ext_scan.pack(side="left", padx=(0, 6))
+        ctk.CTkButton(
+            sel_btns, text="Select All", width=80, height=30, corner_radius=8,
             fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER, font=ctk.CTkFont(family="Segoe UI", size=12),
             command=lambda: self.ext_tree.selection_set(self.ext_tree.get_children()),
         ).pack(side="left", padx=(0, 6))
         ctk.CTkButton(
-            sel_btns, text="Deselect", width=78, height=30, corner_radius=8,
+            sel_btns, text="Deselect", width=74, height=30, corner_radius=8,
             fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER, text_color=TEXT_MUTED,
             font=ctk.CTkFont(family="Segoe UI", size=12),
             command=lambda: self.ext_tree.selection_remove(self.ext_tree.selection()),
         ).pack(side="left")
 
         ext_wrap = ctk.CTkFrame(tr_card, fg_color=BG_TABLE, corner_radius=8, border_width=1, border_color=BORDER)
-        ext_wrap.grid(row=1, column=0, sticky="nsew", padx=14, pady=(0, 14))
+        ext_wrap.grid(row=1, column=0, sticky="nsew", padx=14, pady=(0, 8))
         ext_wrap.columnconfigure(0, weight=1)
         ext_wrap.rowconfigure(0, weight=1)
 
-        ecols = ("num", "title", "artist", "duration", "codec", "lsn")
+        ecols = ("num", "title", "artist", "duration", "codec", "lsn", "loudness")
         self.ext_tree = ttk.Treeview(ext_wrap, columns=ecols, show="headings", selectmode="extended", style="Studio.Treeview")
         for cid, heading, w, anc, st in [
-            ("num", "#", 44, "center", False),
-            ("title", "Track Title", 280, "w", True),
-            ("artist", "Performer", 200, "w", True),
-            ("duration", "Length", 74, "center", False),
-            ("codec", "Stream", 96, "center", False),
-            ("lsn", "Sectors", 90, "center", False),
+            ("num", "#", 40, "center", False),
+            ("title", "Track Title", 240, "w", True),
+            ("artist", "Performer", 165, "w", True),
+            ("duration", "Length", 68, "center", False),
+            ("codec", "Stream", 92, "center", False),
+            ("lsn", "Sectors", 78, "center", False),
+            ("loudness", "LUFS / Peak", 142, "center", False),
         ]:
             self.ext_tree.heading(cid, text=heading)
             self.ext_tree.column(cid, width=w, anchor=anc, stretch=st)
@@ -806,79 +1601,121 @@ class SacdBuilderApp(ctk.CTk):
         self.ext_tree.grid(row=0, column=0, sticky="nsew", padx=(2, 0), pady=2)
         evsb.grid(row=0, column=1, sticky="ns", pady=2, padx=(0, 2))
 
+        self._build_audition_bar(tr_card).grid(row=2, column=0, sticky="ew", padx=14, pady=(0, 12))
+
         # Bottom Extraction Controls Card
         out_card = ctk.CTkFrame(page, fg_color=BG_CARD, border_color=BORDER, border_width=1, corner_radius=12)
         out_card.grid(row=3, column=0, sticky="ew", padx=20, pady=(0, 18))
         out_card.columnconfigure(0, weight=1)
 
         row1 = ctk.CTkFrame(out_card, fg_color="transparent")
-        row1.grid(row=0, column=0, sticky="ew", padx=16, pady=(14, 8))
+        row1.grid(row=0, column=0, sticky="ew", padx=16, pady=(12, 6))
         row1.columnconfigure(1, weight=1)
 
         ctk.CTkLabel(row1, text="Output Folder", width=96, anchor="w", font=ctk.CTkFont(family="Segoe UI", size=12), text_color=TEXT_MUTED).grid(row=0, column=0, sticky="w")
         ctk.CTkEntry(
             row1, textvariable=self.var_ext_outdir, placeholder_text="Choose destination folder...",
-            height=32, corner_radius=8, fg_color=BG_INPUT, border_color=BORDER, text_color=TEXT_MAIN,
+            height=30, corner_radius=8, fg_color=BG_INPUT, border_color=BORDER, text_color=TEXT_MAIN,
         ).grid(row=0, column=1, sticky="ew", padx=(0, 8))
         ctk.CTkButton(
-            row1, text="Browse", width=80, height=32, corner_radius=8,
+            row1, text="Browse", width=80, height=30, corner_radius=8,
             fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER, font=ctk.CTkFont(family="Segoe UI", size=12),
             command=self._browse_ext_outdir,
         ).grid(row=0, column=2)
 
+        row1b = ctk.CTkFrame(out_card, fg_color="transparent")
+        row1b.grid(row=1, column=0, sticky="ew", padx=16, pady=(0, 6))
+        row1b.columnconfigure(1, weight=1)
+        ctk.CTkLabel(row1b, text="Name Template", width=96, anchor="w", font=ctk.CTkFont(family="Segoe UI", size=12), text_color=TEXT_MUTED).grid(row=0, column=0, sticky="w")
+        self.cbo_ext_tpl = ctk.CTkComboBox(
+            row1b, values=FILENAME_TEMPLATE_PRESETS, variable=self.var_ext_template,
+            height=28, corner_radius=8, fg_color=BG_INPUT, border_color=BORDER,
+            button_color=BTN_SEC, button_hover_color=ACCENT,
+        )
+        self.cbo_ext_tpl.grid(row=0, column=1, sticky="ew", padx=(0, 14))
+        self.sw_ext_rg = ctk.CTkSwitch(
+            row1b, text="ReplayGain 2.0", variable=self.var_ext_rg,
+            progress_color=ACCENT, button_color=TEXT_MAIN,
+            font=ctk.CTkFont(family="Segoe UI", size=12), text_color=TEXT_MUTED,
+        )
+        self.sw_ext_rg.configure(state="disabled")
+        self.sw_ext_rg.grid(row=0, column=2, sticky="e")
+
         row2 = ctk.CTkFrame(out_card, fg_color="transparent")
-        row2.grid(row=1, column=0, sticky="ew", padx=16, pady=(2, 6))
+        row2.grid(row=2, column=0, sticky="ew", padx=16, pady=(0, 6))
         ctk.CTkLabel(row2, text="Output Format", width=96, anchor="w", font=ctk.CTkFont(family="Segoe UI", size=12), text_color=TEXT_MUTED).pack(side="left")
 
         self.seg_ext_fmt = ctk.CTkSegmentedButton(
             row2, values=["DSF (.dsf)", "DFF (.dff)", "WV (.wv)", "FLAC (24-bit)", "WAV (24-bit)"],
             variable=self.var_ext_fmt, command=self._on_ext_fmt_change,
-            height=30, corner_radius=8, fg_color=BG_INPUT,
+            height=28, corner_radius=8, fg_color=BG_INPUT,
             selected_color=ACCENT, selected_hover_color=ACCENT_HOVER,
             unselected_color=BG_INPUT, unselected_hover_color=BTN_SEC,
-            font=ctk.CTkFont(family="Segoe UI", size=12),
+            font=ctk.CTkFont(family="Segoe UI", size=11),
         )
-        self.seg_ext_fmt.pack(side="left", padx=(0, 14))
+        self.seg_ext_fmt.pack(side="left", padx=(0, 12))
 
         ctk.CTkSwitch(
-            row2, text="Generate .cue", variable=self.var_ext_cue,
+            row2, text=".cue", variable=self.var_ext_cue, width=68,
             progress_color=ACCENT, button_color=TEXT_MAIN,
-            font=ctk.CTkFont(family="Segoe UI", size=12), text_color=TEXT_MUTED,
-        ).pack(side="left")
+            font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_MUTED,
+        ).pack(side="left", padx=(0, 10))
+        self.sw_ext_embed_cue = ctk.CTkSwitch(
+            row2, text="Embed CUE", variable=self.var_ext_embed_cue, width=104,
+            progress_color=ACCENT, button_color=TEXT_MAIN,
+            font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_MUTED,
+        )
+        self.sw_ext_embed_cue.configure(state="disabled")
+        self.sw_ext_embed_cue.pack(side="left", padx=(0, 10))
+        self.sw_ext_single = ctk.CTkSwitch(
+            row2, text="Single Gapless Album", variable=self.var_ext_single_file,
+            progress_color=ACCENT, button_color=TEXT_MAIN,
+            font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_MUTED,
+        )
+        self.sw_ext_single.pack(side="left")
 
         row2b = ctk.CTkFrame(out_card, fg_color="transparent")
-        row2b.grid(row=2, column=0, sticky="ew", padx=16, pady=(0, 10))
+        row2b.grid(row=3, column=0, sticky="ew", padx=16, pady=(0, 8))
         ctk.CTkLabel(row2b, text="PCM Options", width=96, anchor="w", font=ctk.CTkFont(family="Segoe UI", size=12), text_color=TEXT_MUTED).pack(side="left")
 
         ctk.CTkLabel(row2b, text="Rate:", font=ctk.CTkFont(family="Segoe UI", size=12), text_color=TEXT_MUTED).pack(side="left", padx=(0, 4))
         self.opt_pcm_rate = ctk.CTkOptionMenu(
             row2b, values=["88.2 kHz", "176.4 kHz", "44.1 kHz", "96 kHz"],
-            variable=self.var_ext_rate, width=96, height=28, corner_radius=8,
+            variable=self.var_ext_rate, width=92, height=28, corner_radius=8,
             fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
         )
         self.opt_pcm_rate.configure(state="disabled")
-        self.opt_pcm_rate.pack(side="left", padx=(0, 14))
+        self.opt_pcm_rate.pack(side="left", padx=(0, 12))
 
         ctk.CTkLabel(row2b, text="Gain:", font=ctk.CTkFont(family="Segoe UI", size=12), text_color=TEXT_MUTED).pack(side="left", padx=(0, 4))
         self.opt_pcm_gain = ctk.CTkOptionMenu(
             row2b, values=["+0 dB", "+3 dB", "+6 dB"],
-            variable=self.var_ext_gain, width=84, height=28, corner_radius=8,
+            variable=self.var_ext_gain, width=80, height=28, corner_radius=8,
             fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
         )
         self.opt_pcm_gain.configure(state="disabled")
-        self.opt_pcm_gain.pack(side="left", padx=(0, 14))
+        self.opt_pcm_gain.pack(side="left", padx=(0, 12))
 
-        ctk.CTkLabel(row2b, text="Ultrasonic LPF:", font=ctk.CTkFont(family="Segoe UI", size=12), text_color=TEXT_MUTED).pack(side="left", padx=(0, 4))
+        ctk.CTkLabel(row2b, text="LPF:", font=ctk.CTkFont(family="Segoe UI", size=12), text_color=TEXT_MUTED).pack(side="left", padx=(0, 4))
         self.opt_pcm_lpf = ctk.CTkOptionMenu(
             row2b, values=["24 kHz", "30 kHz", "40 kHz", "Off"],
-            variable=self.var_ext_lpf, width=90, height=28, corner_radius=8,
+            variable=self.var_ext_lpf, width=84, height=28, corner_radius=8,
             fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
         )
         self.opt_pcm_lpf.configure(state="disabled")
-        self.opt_pcm_lpf.pack(side="left")
+        self.opt_pcm_lpf.pack(side="left", padx=(0, 12))
+
+        ctk.CTkLabel(row2b, text="Clip Guard:", font=ctk.CTkFont(family="Segoe UI", size=12), text_color=TEXT_MUTED).pack(side="left", padx=(0, 4))
+        self.opt_pcm_limiter = ctk.CTkOptionMenu(
+            row2b, values=list(PCM_LIMITER_MAP.keys()),
+            variable=self.var_ext_limiter, width=142, height=28, corner_radius=8,
+            fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
+        )
+        self.opt_pcm_limiter.configure(state="disabled")
+        self.opt_pcm_limiter.pack(side="left")
 
         row3 = ctk.CTkFrame(out_card, fg_color="transparent")
-        row3.grid(row=3, column=0, sticky="ew", padx=16, pady=(2, 6))
+        row3.grid(row=4, column=0, sticky="ew", padx=16, pady=(2, 6))
         row3.columnconfigure(0, weight=1)
 
         self.ext_progress = ctk.CTkProgressBar(row3, height=10, corner_radius=5, fg_color=BG_INPUT, progress_color=ACCENT)
@@ -916,7 +1753,7 @@ class SacdBuilderApp(ctk.CTk):
         ctk.CTkLabel(
             out_card, textvariable=self.var_ext_status, font=ctk.CTkFont(family="Segoe UI", size=11),
             text_color=TEXT_MUTED, anchor="w",
-        ).grid(row=4, column=0, sticky="ew", padx=16, pady=(0, 12))
+        ).grid(row=5, column=0, sticky="ew", padx=16, pady=(0, 12))
 
         return page
 
@@ -984,21 +1821,38 @@ class SacdBuilderApp(ctk.CTk):
 
         vbtns = ctk.CTkFrame(mbar, fg_color="transparent")
         vbtns.grid(row=0, column=2, sticky="e")
+        ctk.CTkButton(
+            vbtns, text="▶ Play", width=68, height=30, corner_radius=8,
+            fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER, font=ctk.CTkFont(family="Segoe UI", size=12),
+            command=self._play_selected_insp_track,
+        ).pack(side="left", padx=(0, 6))
+        self.btn_edit_meta = ctk.CTkButton(
+            vbtns, text="Edit Metadata...", width=116, height=30, corner_radius=8,
+            fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER, font=ctk.CTkFont(family="Segoe UI", size=12),
+            command=self._open_edit_iso_metadata,
+        )
+        self.btn_edit_meta.pack(side="left", padx=(0, 6))
+        self.btn_to_2048 = ctk.CTkButton(
+            vbtns, text="2064B → 2048B...", width=124, height=30, corner_radius=8,
+            fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER, font=ctk.CTkFont(family="Segoe UI", size=12),
+            command=self._convert_iso_2064_to_2048,
+        )
+        self.btn_to_2048.pack(side="left", padx=(0, 6))
         self.btn_verify = ctk.CTkButton(
-            vbtns, text="✓ Verify Integrity", width=124, height=30, corner_radius=8,
+            vbtns, text="✓ Verify Integrity", width=118, height=30, corner_radius=8,
             fg_color=ACCENT, hover_color=ACCENT_HOVER, font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
             command=self._start_verify_iso,
         )
         self.btn_verify.pack(side="left", padx=(0, 6))
         self.btn_export_info = ctk.CTkButton(
-            vbtns, text="Export info.txt...", width=116, height=30, corner_radius=8,
+            vbtns, text="Export info.txt...", width=108, height=30, corner_radius=8,
             fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER, font=ctk.CTkFont(family="Segoe UI", size=12),
             command=self._export_info_txt,
         )
         self.btn_export_info.pack(side="left")
 
         insp_wrap = ctk.CTkFrame(map_card, fg_color=BG_TABLE, corner_radius=8, border_width=1, border_color=BORDER)
-        insp_wrap.grid(row=1, column=0, sticky="nsew", padx=14, pady=(0, 14))
+        insp_wrap.grid(row=1, column=0, sticky="nsew", padx=14, pady=(0, 8))
         insp_wrap.columnconfigure(0, weight=1)
         insp_wrap.rowconfigure(0, weight=1)
 
@@ -1023,6 +1877,8 @@ class SacdBuilderApp(ctk.CTk):
         self.insp_tree.configure(yscrollcommand=ivsb.set)
         self.insp_tree.grid(row=0, column=0, sticky="nsew", padx=(2, 0), pady=2)
         ivsb.grid(row=0, column=1, sticky="ns", pady=2, padx=(0, 2))
+
+        self._build_audition_bar(map_card).grid(row=2, column=0, sticky="ew", padx=14, pady=(0, 12))
 
         # Bottom Card: 1-Click ISO Shrink / Re-authoring & Progress
         shrink_card = ctk.CTkFrame(page, fg_color=BG_CARD, border_color=BORDER, border_width=1, corner_radius=12)
@@ -1110,80 +1966,111 @@ class SacdBuilderApp(ctk.CTk):
         orow1 = ctk.CTkFrame(opt_card, fg_color="transparent")
         orow1.grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 6))
         ctk.CTkButton(
-            orow1, text="+ Album Folder (Author)", width=158, height=32, corner_radius=8,
+            orow1, text="+ Album Folder", width=136, height=32, corner_radius=8,
             fg_color=ACCENT, hover_color=ACCENT_HOVER, font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
             command=self._batch_add_author_folder,
-        ).pack(side="left", padx=(0, 6))
+        ).pack(side="left", padx=(0, 5))
         ctk.CTkButton(
-            orow1, text="+ Parent Folder (Multi-Album)", width=180, height=32, corner_radius=8,
+            orow1, text="+ Multi-Album", width=114, height=32, corner_radius=8,
             fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER, font=ctk.CTkFont(family="Segoe UI", size=12),
             command=self._batch_add_parent_folder,
-        ).pack(side="left", padx=(0, 6))
+        ).pack(side="left", padx=(0, 5))
         ctk.CTkButton(
-            orow1, text="+ ISOs (Extract)", width=118, height=32, corner_radius=8,
+            orow1, text="+ ISOs (Extract)", width=114, height=32, corner_radius=8,
             fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER, font=ctk.CTkFont(family="Segoe UI", size=12),
             command=self._batch_add_extract_isos,
-        ).pack(side="left", padx=(0, 6))
+        ).pack(side="left", padx=(0, 5))
         ctk.CTkButton(
-            orow1, text="+ ISOs (Shrink)", width=114, height=32, corner_radius=8,
+            orow1, text="+ ISOs (Shrink)", width=108, height=32, corner_radius=8,
             fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER, font=ctk.CTkFont(family="Segoe UI", size=12),
             command=self._batch_add_shrink_isos,
-        ).pack(side="left", padx=(0, 12))
+        ).pack(side="left", padx=(0, 5))
+        ctk.CTkButton(
+            orow1, text="+ ISOs (2064→2048)", width=134, height=32, corner_radius=8,
+            fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER, font=ctk.CTkFont(family="Segoe UI", size=12),
+            command=self._batch_add_2064_isos,
+        ).pack(side="left", padx=(0, 8))
 
         ctk.CTkButton(
-            orow1, text="Remove", width=68, height=32, corner_radius=8,
+            orow1, text="Remove", width=64, height=32, corner_radius=8,
             fg_color=BTN_DANGER, hover_color=BTN_DANGER_HOVER, text_color=TEXT_DANGER,
             font=ctk.CTkFont(family="Segoe UI", size=12), command=self._batch_remove_selected,
         ).pack(side="right")
         ctk.CTkButton(
-            orow1, text="Clear All", width=72, height=32, corner_radius=8,
+            orow1, text="Clear All", width=68, height=32, corner_radius=8,
             fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER, text_color=TEXT_MUTED,
             font=ctk.CTkFont(family="Segoe UI", size=12), command=self._batch_clear_all,
-        ).pack(side="right", padx=(0, 6))
+        ).pack(side="right", padx=(0, 5))
         ctk.CTkButton(
-            orow1, text="Clear Done", width=80, height=32, corner_radius=8,
+            orow1, text="Clear Done", width=74, height=32, corner_radius=8,
             fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER, text_color=TEXT_MUTED,
             font=ctk.CTkFont(family="Segoe UI", size=12), command=self._batch_clear_done,
-        ).pack(side="right", padx=(0, 6))
+        ).pack(side="right", padx=(0, 5))
 
         orow2 = ctk.CTkFrame(opt_card, fg_color="transparent")
-        orow2.grid(row=1, column=0, sticky="ew", padx=14, pady=(2, 12))
+        orow2.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 5))
         ctk.CTkSwitch(
             orow2, text="Author DST", variable=self.var_batch_dst,
             progress_color=ACCENT, button_color=TEXT_MAIN,
             font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_MUTED,
         ).pack(side="left", padx=(0, 12))
-        ctk.CTkLabel(orow2, text="Extract:", font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_MUTED).pack(side="left", padx=(0, 4))
+        ctk.CTkLabel(orow2, text="SDM:", font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_MUTED).pack(side="left", padx=(0, 4))
         ctk.CTkOptionMenu(
-            orow2, values=["DSF (.dsf)", "DFF (.dff)", "WV (.wv)", "FLAC (24-bit)", "WAV (24-bit)"],
-            variable=self.var_batch_fmt, width=112, height=26, corner_radius=6,
-            fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
-        ).pack(side="left", padx=(0, 6))
-        ctk.CTkOptionMenu(
-            orow2, values=["Auto", "Stereo", "Multichannel"],
-            variable=self.var_batch_area, width=102, height=26, corner_radius=6,
-            fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
-        ).pack(side="left", padx=(0, 6))
-        ctk.CTkOptionMenu(
-            orow2, values=["88.2 kHz", "176.4 kHz", "44.1 kHz", "96 kHz"],
-            variable=self.var_batch_rate, width=86, height=26, corner_radius=6,
-            fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
-        ).pack(side="left", padx=(0, 6))
-        ctk.CTkOptionMenu(
-            orow2, values=["+0 dB", "+3 dB", "+6 dB"],
-            variable=self.var_batch_gain, width=74, height=26, corner_radius=6,
-            fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
-        ).pack(side="left", padx=(0, 6))
-        ctk.CTkOptionMenu(
-            orow2, values=["24 kHz", "30 kHz", "40 kHz", "Off"],
-            variable=self.var_batch_lpf, width=78, height=26, corner_radius=6,
+            orow2, values=list(SDM_ORDER_GUI_MAP.keys()), variable=self.var_batch_sdm, width=136, height=26, corner_radius=6,
             fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
         ).pack(side="left", padx=(0, 10))
+        ctk.CTkLabel(orow2, text="DSD:", font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_MUTED).pack(side="left", padx=(0, 4))
+        ctk.CTkOptionMenu(
+            orow2, values=list(DSD_PRESET_GUI_MAP.keys()), variable=self.var_batch_preset, width=128, height=26, corner_radius=6,
+            fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
+        ).pack(side="left", padx=(0, 14))
         ctk.CTkLabel(orow2, text="Shrink:", font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_MUTED).pack(side="left", padx=(0, 4))
         ctk.CTkOptionMenu(
             orow2, values=["DST Compress", "Stereo Only", "MCH Only"],
             variable=self.var_batch_shrink, width=116, height=26, corner_radius=6,
             fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
+        ).pack(side="left")
+
+        orow2b = ctk.CTkFrame(opt_card, fg_color="transparent")
+        orow2b.grid(row=2, column=0, sticky="ew", padx=14, pady=(0, 10))
+        ctk.CTkLabel(orow2b, text="Extract:", font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_MUTED).pack(side="left", padx=(0, 4))
+        ctk.CTkOptionMenu(
+            orow2b, values=["DSF (.dsf)", "DFF (.dff)", "WV (.wv)", "FLAC (24-bit)", "WAV (24-bit)"],
+            variable=self.var_batch_fmt, width=112, height=26, corner_radius=6,
+            fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
+        ).pack(side="left", padx=(0, 5))
+        ctk.CTkOptionMenu(
+            orow2b, values=["Auto", "Stereo", "Multichannel"],
+            variable=self.var_batch_area, width=102, height=26, corner_radius=6,
+            fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
+        ).pack(side="left", padx=(0, 5))
+        ctk.CTkOptionMenu(
+            orow2b, values=["88.2 kHz", "176.4 kHz", "44.1 kHz", "96 kHz"],
+            variable=self.var_batch_rate, width=84, height=26, corner_radius=6,
+            fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
+        ).pack(side="left", padx=(0, 5))
+        ctk.CTkOptionMenu(
+            orow2b, values=["+0 dB", "+3 dB", "+6 dB"],
+            variable=self.var_batch_gain, width=72, height=26, corner_radius=6,
+            fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
+        ).pack(side="left", padx=(0, 5))
+        ctk.CTkOptionMenu(
+            orow2b, values=["24 kHz", "30 kHz", "40 kHz", "Off"],
+            variable=self.var_batch_lpf, width=76, height=26, corner_radius=6,
+            fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
+        ).pack(side="left", padx=(0, 5))
+        ctk.CTkOptionMenu(
+            orow2b, values=list(PCM_LIMITER_MAP.keys()),
+            variable=self.var_batch_limiter, width=128, height=26, corner_radius=6,
+            fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
+        ).pack(side="left", padx=(0, 10))
+        ctk.CTkCheckBox(
+            orow2b, text="RG 2.0", variable=self.var_batch_rg, width=68,
+            font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_MUTED, fg_color=ACCENT, hover_color=ACCENT_HOVER,
+        ).pack(side="left", padx=(0, 6))
+        ctk.CTkCheckBox(
+            orow2b, text="CUE", variable=self.var_batch_cue, width=54,
+            font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_MUTED, fg_color=ACCENT, hover_color=ACCENT_HOVER,
         ).pack(side="left")
 
         # Queue Table Card
@@ -1307,6 +2194,7 @@ class SacdBuilderApp(ctk.CTk):
                     "sample_count": e.track.sample_count,
                     "start_sec": e.track.start_sec,
                     "end_sec": e.track.end_sec,
+                    "pregap_sec": float(getattr(e.track, "pregap_sec", 0.0) or 0.0),
                 }
                 for e in entries
             ]
@@ -1321,6 +2209,11 @@ class SacdBuilderApp(ctk.CTk):
             "output": self.var_output.get(),
             "cover": self.var_cover.get(),
             "use_dst": self.var_use_dst.get(),
+            "sdm_order": self.var_sdm_order.get(),
+            "sdm_dither": self.var_sdm_dither.get(),
+            "dsd_preset": self.var_dsd_preset.get(),
+            "gapless": self.var_gapless.get(),
+            "crossfade": self.var_crossfade.get(),
             "stereo": _ser(self.stereo_entries),
             "mch": _ser(self.mch_entries),
         }
@@ -1349,6 +2242,16 @@ class SacdBuilderApp(ctk.CTk):
             self.var_copyright.set(data.get("copyright", ""))
             self.var_output.set(data.get("output", ""))
             self.var_use_dst.set(bool(data.get("use_dst", False)))
+            if data.get("sdm_order") in SDM_ORDER_GUI_MAP:
+                self.var_sdm_order.set(data["sdm_order"])
+            if data.get("sdm_dither") in SDM_DITHER_GUI_MAP:
+                self.var_sdm_dither.set(data["sdm_dither"])
+            if data.get("dsd_preset") in DSD_PRESET_GUI_MAP:
+                self.var_dsd_preset.set(data["dsd_preset"])
+            if "gapless" in data:
+                self.var_gapless.set(bool(data["gapless"]))
+            if "crossfade" in data:
+                self.var_crossfade.set(str(data["crossfade"]))
             self._set_cover_preview(data.get("cover", ""))
 
             def _deser(items):
@@ -1368,6 +2271,7 @@ class SacdBuilderApp(ctk.CTk):
                         source_path=it["path"],
                         start_sec=float(it.get("start_sec", 0.0)),
                         end_sec=it.get("end_sec"),
+                        pregap_sec=float(it.get("pregap_sec", 0.0) or 0.0),
                     )
                     out.append(TrackEntry(path=it["path"], track=trk))
                 return out
@@ -1561,7 +2465,7 @@ class SacdBuilderApp(ctk.CTk):
         dlg = EditTrackDialog(self, entry)
         self.wait_window(dlg)
         if dlg.result:
-            title, artist, composer, songwriter, arranger, isrc = dlg.result
+            title, artist, composer, songwriter, arranger, isrc, pregap = dlg.result
             if title:
                 entry.track.title = title
             entry.track.artist = artist
@@ -1569,6 +2473,7 @@ class SacdBuilderApp(ctk.CTk):
             entry.track.songwriter = songwriter
             entry.track.arranger = arranger
             entry.track.isrc = isrc
+            entry.track.pregap_sec = pregap
             self._refresh_tree()
             self.tree.selection_set(str(idx))
 
@@ -1610,6 +2515,11 @@ class SacdBuilderApp(ctk.CTk):
         except ValueError:
             messagebox.showerror("Invalid Year", "Release year must be a number (e.g. 2026).")
             return
+        try:
+            crossfade_sec = max(0.0, float(self.var_crossfade.get().strip() or "0"))
+        except ValueError:
+            messagebox.showerror("Invalid Crossfade", "Crossfade duration must be a number (seconds, e.g. 0.0).")
+            return
 
         album_title = self.var_album.get().strip() or "SACD Album"
         album_artist = self.var_artist.get().strip() or "Unknown Artist"
@@ -1618,6 +2528,10 @@ class SacdBuilderApp(ctk.CTk):
         publisher = self.var_publisher.get().strip()
         copyright_str = self.var_copyright.get().strip()
         use_dst = self.var_use_dst.get()
+        gapless = bool(self.var_gapless.get())
+        sdm_order = SDM_ORDER_GUI_MAP.get(self.var_sdm_order.get(), "5th")
+        sdm_dither = SDM_DITHER_GUI_MAP.get(self.var_sdm_dither.get(), "tpdf")
+        dsd_preset = DSD_PRESET_GUI_MAP.get(self.var_dsd_preset.get(), "balanced")
         stereo_tracks = [e.track for e in self.stereo_entries]
         mch_tracks = [e.track for e in self.mch_entries]
 
@@ -1646,6 +2560,11 @@ class SacdBuilderApp(ctk.CTk):
                     progress_cb=on_progress,
                     use_dst=use_dst,
                     cancel_event=self.build_cancel,
+                    gapless=gapless,
+                    crossfade_sec=crossfade_sec,
+                    sdm_order=sdm_order,
+                    sdm_dither=sdm_dither,
+                    dsd_preset=dsd_preset,
                 )
                 self.after(0, lambda: self._on_build_done(out_path, None))
             except Exception as exc:
@@ -1711,6 +2630,8 @@ class SacdBuilderApp(ctk.CTk):
 
         self.ext_disc = disc
         self.ext_area_idx = 0
+        self.ext_loudness_map = {}
+        self.ext_album_rg_info = ""
         self.var_ext_outdir.set(os.path.splitext(disc.iso_path)[0] + "_extracted")
 
         yr_str = f" ({disc.year})" if disc.year else ""
@@ -1723,7 +2644,7 @@ class SacdBuilderApp(ctk.CTk):
             self.seg_ext_area.configure(values=area_labels)
             self.seg_ext_area.set(area_labels[0])
         self._refresh_ext_tree()
-        self.var_ext_status.set("ISO loaded. Select tracks and click Extract.")
+        self.var_ext_status.set("ISO loaded. Select tracks and click Extract (or Scan LUFS / Peak).")
 
     def _on_ext_area_change(self, value: str):
         if not self.ext_disc:
@@ -1742,6 +2663,8 @@ class SacdBuilderApp(ctk.CTk):
         codec_str = "DST (Lossless)" if area.is_dst else "Plain DSD64"
         for idx, trk in enumerate(area.tracks):
             tag = "even" if idx % 2 else "odd"
+            li = self.ext_loudness_map.get((self.ext_area_idx, trk.index))
+            loud_str = f"{li.integrated_lufs:.1f} LUFS / {li.true_peak_dbfs:+.1f} dBTP" if li else "—"
             self.ext_tree.insert(
                 "", "end", iid=str(idx), tags=(tag,),
                 values=(
@@ -1751,6 +2674,7 @@ class SacdBuilderApp(ctk.CTk):
                     _fmt_duration(trk.duration_sec),
                     codec_str,
                     f"{trk.length_lsn:,}",
+                    loud_str,
                 ),
             )
 
@@ -1761,10 +2685,93 @@ class SacdBuilderApp(ctk.CTk):
 
     def _on_ext_fmt_change(self, val: str):
         is_pcm = val.startswith("FLAC") or val.startswith("WAV")
-        st = "normal" if is_pcm else "disabled"
-        self.opt_pcm_rate.configure(state=st)
-        self.opt_pcm_gain.configure(state=st)
-        self.opt_pcm_lpf.configure(state=st)
+        is_flac = val.startswith("FLAC")
+        supports_rg = val.startswith("FLAC") or val.startswith("WV")
+        st_pcm = "normal" if is_pcm else "disabled"
+        self.opt_pcm_rate.configure(state=st_pcm)
+        self.opt_pcm_gain.configure(state=st_pcm)
+        self.opt_pcm_lpf.configure(state=st_pcm)
+        self.opt_pcm_limiter.configure(state=st_pcm)
+        self.sw_ext_embed_cue.configure(state="normal" if is_flac else "disabled")
+        self.sw_ext_rg.configure(state="normal" if supports_rg else "disabled")
+
+    def _play_selected_ext_track(self):
+        if not self.ext_disc or not self.ext_disc.areas:
+            messagebox.showinfo("No ISO Loaded", "Please open an SACD ISO file first.")
+            return
+        area = self.ext_disc.areas[self.ext_area_idx]
+        if not area.tracks:
+            return
+        sel = self.ext_tree.selection()
+        idx = int(sel[0]) if sel else 0
+        idx = max(0, min(idx, len(area.tracks) - 1))
+        trk = area.tracks[idx]
+        self.audition_player.play_iso_track_async(
+            self.ext_disc,
+            area,
+            trk,
+            label=f"{trk.index:02d} - {trk.title}",
+            on_error=lambda m: self.after(0, lambda msg=m: messagebox.showerror("Audition Playback Error", msg)),
+        )
+
+    def _start_ext_loudness_scan(self):
+        if self.extracting:
+            return
+        if not self.ext_disc or not self.ext_disc.areas:
+            messagebox.showerror("No ISO Loaded", "Please open an SACD ISO file first.")
+            return
+        disc = self.ext_disc
+        area_idx = self.ext_area_idx
+        area = disc.areas[area_idx]
+        lpf_hz = PCM_LPF_MAP.get(self.var_ext_lpf.get(), 30000)
+
+        self.extracting = True
+        self.ext_cancel.clear()
+        self.btn_ext_scan.configure(state="disabled")
+        self.btn_ext_sel.configure(state="disabled")
+        self.btn_ext_all.configure(state="disabled")
+        self.btn_ext_cancel.configure(state="normal")
+        self.ext_progress.set(0)
+
+        def on_prog(step, total, msg):
+            self.after(0, lambda: (self.ext_progress.set(step / max(1, total)), self.var_ext_status.set(msg)))
+
+        def worker():
+            try:
+                res = scan_sacd_area_loudness(
+                    disc=disc,
+                    area=area,
+                    tracks=area.tracks,
+                    pcm_lpf_hz=lpf_hz,
+                    progress_cb=on_prog,
+                    cancel_event=self.ext_cancel,
+                )
+                self.after(0, lambda r=res: self._on_ext_scan_done(area_idx, area, r, None))
+            except Exception as exc:
+                self.after(0, lambda e=exc: self._on_ext_scan_done(area_idx, area, None, e))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_ext_scan_done(self, area_idx: int, area: SacdAreaInfo, res, error: Optional[Exception]):
+        self.extracting = False
+        self.btn_ext_scan.configure(state="normal")
+        self.btn_ext_sel.configure(state="normal")
+        self.btn_ext_all.configure(state="normal")
+        self.btn_ext_cancel.configure(state="disabled")
+        if isinstance(error, ExtractCancelledError):
+            self.ext_progress.set(0)
+            self.var_ext_status.set("LUFS / True-Peak scan cancelled.")
+        elif error or not res:
+            self.var_ext_status.set(f"Scan failed: {error}")
+            messagebox.showerror("Loudness Scan Failed", str(error))
+        else:
+            stats, alb_gain, alb_peak = res
+            for trk, li in zip(area.tracks, stats):
+                self.ext_loudness_map[(area_idx, trk.index)] = li
+            self.ext_album_rg_info = f"Album Gain: {alb_gain:+.2f} dB  •  Max Peak: {alb_peak:.4f}"
+            self._refresh_ext_tree()
+            self.ext_progress.set(1.0)
+            self.var_ext_status.set(f"Scan complete ({area.name}): {self.ext_album_rg_info}")
 
     def _cancel_extract(self):
         if self.extracting:
@@ -1796,11 +2803,17 @@ class SacdBuilderApp(ctk.CTk):
         pcm_rate = PCM_RATE_MAP.get(self.var_ext_rate.get(), 88200)
         pcm_gain_db = PCM_GAIN_MAP.get(self.var_ext_gain.get(), 0.0)
         pcm_lpf_hz = PCM_LPF_MAP.get(self.var_ext_lpf.get(), None)
+        limiter_mode = PCM_LIMITER_MAP.get(self.var_ext_limiter.get(), "off")
+        filename_template = self.var_ext_template.get().strip() or DEFAULT_FILENAME_TEMPLATE
+        write_replaygain = bool(self.var_ext_rg.get())
         gen_cue = self.var_ext_cue.get()
+        embed_cue = bool(self.var_ext_embed_cue.get())
+        single_file_album = bool(self.var_ext_single_file.get())
         disc = self.ext_disc
 
         self.extracting = True
         self.ext_cancel.clear()
+        self.btn_ext_scan.configure(state="disabled")
         self.btn_ext_sel.configure(state="disabled")
         self.btn_ext_all.configure(state="disabled", text="Extracting...")
         self.btn_ext_cancel.configure(state="normal")
@@ -1823,6 +2836,11 @@ class SacdBuilderApp(ctk.CTk):
                     cancel_event=self.ext_cancel,
                     pcm_gain_db=pcm_gain_db,
                     pcm_lpf_hz=pcm_lpf_hz,
+                    limiter_mode=limiter_mode,
+                    filename_template=filename_template,
+                    write_replaygain=write_replaygain,
+                    embed_cue=embed_cue,
+                    single_file_album=single_file_album,
                 )
                 self.after(0, lambda: self._on_extract_done(out_dir, len(files), fmt, None))
             except Exception as exc:
@@ -1832,6 +2850,7 @@ class SacdBuilderApp(ctk.CTk):
 
     def _on_extract_done(self, out_dir: str, count: int, fmt: str, error: Optional[Exception]):
         self.extracting = False
+        self.btn_ext_scan.configure(state="normal")
         self.btn_ext_sel.configure(state="normal")
         self.btn_ext_all.configure(state="normal", text="Extract All Tracks")
         self.btn_ext_cancel.configure(state="disabled")
@@ -1970,12 +2989,120 @@ class SacdBuilderApp(ctk.CTk):
         st = "disabled" if busy else "normal"
         self.btn_verify.configure(state=st)
         self.btn_reauthor.configure(state=st)
+        self.btn_edit_meta.configure(state=st)
+        self.btn_to_2048.configure(state=st)
         self.btn_insp_cancel.configure(state="normal" if busy else "disabled")
 
     def _cancel_inspect_job(self):
         if self.insp_busy:
             self.insp_cancel.set()
             self.var_insp_status.set("Cancelling...")
+
+    def _play_selected_insp_track(self):
+        if not self.insp_disc or not self.insp_disc.areas:
+            messagebox.showinfo("No ISO Loaded", "Please open an SACD ISO file first.")
+            return
+        area = self.insp_disc.areas[self.insp_area_idx]
+        if not area.tracks:
+            return
+        sel = self.insp_tree.selection()
+        idx = int(sel[0]) if sel else 0
+        idx = max(0, min(idx, len(area.tracks) - 1))
+        trk = area.tracks[idx]
+        self.audition_player.play_iso_track_async(
+            self.insp_disc,
+            area,
+            trk,
+            label=f"{trk.index:02d} - {trk.title}",
+            on_error=lambda m: self.after(0, lambda msg=m: messagebox.showerror("Audition Playback Error", msg)),
+        )
+
+    def _open_edit_iso_metadata(self):
+        if self.insp_busy:
+            return
+        if not self.insp_disc or not self.insp_disc.areas:
+            messagebox.showinfo("No ISO Loaded", "Please open an SACD ISO file first.")
+            return
+        dlg = EditIsoMetadataDialog(self, self.insp_disc)
+        self.wait_window(dlg)
+        if dlg.result:
+            updated = dlg.result
+            self._on_insp_iso_loaded(updated, None)
+            self.var_insp_status.set("In-place metadata updated.")
+            if (
+                self.ext_disc is not None
+                and os.path.abspath(self.ext_disc.iso_path) == os.path.abspath(updated.iso_path)
+            ):
+                self._on_iso_loaded(updated, None)
+
+    def _convert_iso_2064_to_2048(self):
+        if self.insp_busy:
+            return
+        if not self.insp_disc:
+            messagebox.showerror("No ISO Loaded", "Please open an SACD ISO file first.")
+            return
+        if self.insp_disc.sector_size != 2064:
+            messagebox.showinfo(
+                "Already Clean 2,048B ISO",
+                f"'{os.path.basename(self.insp_disc.iso_path)}' already uses {self.insp_disc.sector_size}B/sector "
+                "(only raw 2,064-byte/sector SACD ISOs need header/EDC stripping).",
+            )
+            return
+
+        src_iso = self.insp_disc.iso_path
+        stem = os.path.splitext(os.path.basename(src_iso))[0]
+        out_iso = filedialog.asksaveasfilename(
+            title="Save Clean 2,048B SACD ISO As",
+            initialdir=os.path.dirname(src_iso),
+            initialfile=f"{stem}_2048.iso",
+            defaultextension=".iso",
+            filetypes=[("SACD ISO Image (*.iso)", "*.iso"), ("All Files", "*.*")],
+        )
+        if not out_iso:
+            return
+
+        self._set_insp_busy(True)
+        self.insp_cancel.clear()
+        self.insp_progress.set(0)
+
+        def on_prog(step, total, msg):
+            self.after(0, lambda: (self.insp_progress.set(step / max(1, total)), self.var_insp_status.set(msg)))
+
+        def worker():
+            try:
+                res = convert_2064_to_2048_iso(
+                    src_iso_path=src_iso,
+                    out_iso_path=out_iso,
+                    progress_cb=on_prog,
+                    cancel_event=self.insp_cancel,
+                )
+                self.after(0, lambda: self._on_2064_done(out_iso, res, None))
+            except Exception as exc:
+                self.after(0, lambda: self._on_2064_done(out_iso, None, exc))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_2064_done(self, out_iso: str, res: Optional[dict], error: Optional[Exception]):
+        self._set_insp_busy(False)
+        if isinstance(error, BuildCancelledError):
+            self.insp_progress.set(0)
+            self.var_insp_status.set("2064B -> 2048B conversion cancelled.")
+        elif error or not res:
+            self.var_insp_status.set(f"Error: {error}")
+            messagebox.showerror("2064B -> 2048B Conversion Failed", str(error))
+        else:
+            self.last_reauth_iso = out_iso
+            self.insp_progress.set(1.0)
+            saved_mb = res["saved_bytes"] / (1024 * 1024)
+            out_mb = res["out_size"] / (1024 * 1024)
+            self.var_insp_status.set(
+                f"Converted to clean 2,048B ISO: {os.path.basename(out_iso)} ({out_mb:.1f} MB, {saved_mb:.1f} MB stripped)"
+            )
+            messagebox.showinfo(
+                "2064B -> 2048B Conversion Complete",
+                f"Created clean 2,048B Scarlet Book ISO:\n{out_iso}\n\n"
+                f"Sectors: {res['sectors_converted']:,}  •  Saved: {saved_mb:.2f} MB",
+            )
 
     def _start_verify_iso(self):
         if self.insp_busy:
@@ -2143,12 +3270,19 @@ class SacdBuilderApp(ctk.CTk):
         folder = os.path.normpath(folder)
         out_iso = os.path.join(os.path.dirname(folder), f"{os.path.basename(folder)}.iso")
         use_dst = self.var_batch_dst.get()
+        sdm_order = SDM_ORDER_GUI_MAP.get(self.var_batch_sdm.get(), "5th")
+        dsd_preset = DSD_PRESET_GUI_MAP.get(self.var_batch_preset.get(), "balanced")
         self.batch_jobs.append(
             BatchJob(
                 job_type="author",
                 source=folder,
                 output=out_iso,
-                options={"use_dst": use_dst},
+                options={
+                    "use_dst": use_dst,
+                    "sdm_order": sdm_order,
+                    "dsd_preset": dsd_preset,
+                    "gapless": True,
+                },
             )
         )
 
@@ -2159,7 +3293,10 @@ class SacdBuilderApp(ctk.CTk):
         rate = PCM_RATE_MAP.get(self.var_batch_rate.get(), 88200)
         gain_db = PCM_GAIN_MAP.get(self.var_batch_gain.get(), 0.0)
         lpf_hz = PCM_LPF_MAP.get(self.var_batch_lpf.get(), None)
+        limiter_mode = PCM_LIMITER_MAP.get(self.var_batch_limiter.get(), "off")
+        write_rg = bool(self.var_batch_rg.get())
         gen_cue = self.var_batch_cue.get()
+        tpl = self.var_ext_template.get().strip() or DEFAULT_FILENAME_TEMPLATE
         self.batch_jobs.append(
             BatchJob(
                 job_type="extract",
@@ -2171,7 +3308,10 @@ class SacdBuilderApp(ctk.CTk):
                     "pcm_rate": rate,
                     "pcm_gain_db": gain_db,
                     "pcm_lpf_hz": lpf_hz,
+                    "limiter_mode": limiter_mode,
+                    "write_replaygain": write_rg,
                     "generate_cue": gen_cue,
+                    "filename_template": tpl,
                 },
             )
         )
@@ -2195,6 +3335,17 @@ class SacdBuilderApp(ctk.CTk):
                 source=iso_path,
                 output=out_iso,
                 options={"keep_stereo": keep_stereo, "keep_mch": keep_mch, "use_dst": use_dst, "mode": mode},
+            )
+        )
+
+    def _enqueue_2064_iso(self, iso_path: str):
+        out_iso = os.path.splitext(iso_path)[0] + "_2048.iso"
+        self.batch_jobs.append(
+            BatchJob(
+                job_type="clean2048",
+                source=iso_path,
+                output=out_iso,
+                options={"mode": "2064B -> 2048B"},
             )
         )
 
@@ -2249,6 +3400,17 @@ class SacdBuilderApp(ctk.CTk):
             self._refresh_batch_tree()
             self.var_batch_status.set(f"Queued {len(paths)} ISO(s) for shrink/re-authoring.")
 
+    def _batch_add_2064_isos(self):
+        paths = filedialog.askopenfilenames(
+            title="Select Raw 2,064B SACD ISOs to Strip to 2,048B",
+            filetypes=[("SACD ISO Image (*.iso)", "*.iso"), ("All Files", "*.*")],
+        )
+        if paths:
+            for p in paths:
+                self._enqueue_2064_iso(p)
+            self._refresh_batch_tree()
+            self.var_batch_status.set(f"Queued {len(paths)} raw ISO(s) for 2064B -> 2048B conversion.")
+
     def _batch_remove_selected(self):
         if self.batch_running:
             return
@@ -2274,7 +3436,8 @@ class SacdBuilderApp(ctk.CTk):
             tag = "even" if idx % 2 else "odd"
             if job.job_type == "author":
                 t_label = "AUTHOR"
-                opt_str = "DST" if job.options.get("use_dst") else "Plain DSD"
+                codec = "DST" if job.options.get("use_dst") else "DSD64"
+                opt_str = f"{codec} ({job.options.get('sdm_order', '5th')}, {job.options.get('dsd_preset', 'balanced')})"
             elif job.job_type == "extract":
                 t_label = "EXTRACT"
                 fmt = job.options.get("fmt", "dsf").upper()
@@ -2282,8 +3445,14 @@ class SacdBuilderApp(ctk.CTk):
                 if fmt in ("FLAC", "WAV"):
                     g = job.options.get("pcm_gain_db", 0.0)
                     lpf = job.options.get("pcm_lpf_hz")
-                    extra = f" {job.options.get('pcm_rate', 88200)//1000}k +{g:g}dB" + (f" LPF {lpf//1000}k" if lpf else "")
+                    lim = job.options.get("limiter_mode", "off")
+                    extra = f" {job.options.get('pcm_rate', 88200)//1000}k +{g:g}dB" + (f" LPF {lpf//1000}k" if lpf else "") + (f" [{lim}]" if lim != "off" else "")
+                if job.options.get("write_replaygain") and fmt in ("FLAC", "WV"):
+                    extra += " +RG"
                 opt_str = f"{fmt} ({job.options.get('area', 'auto')}){extra}"
+            elif job.job_type == "clean2048":
+                t_label = "2064→2048"
+                opt_str = "Strip headers/EDC"
             else:
                 t_label = "SHRINK"
                 opt_str = job.options.get("mode", "DST Compress")
@@ -2347,6 +3516,9 @@ class SacdBuilderApp(ctk.CTk):
             use_dst=bool(job.options.get("use_dst", False)),
             progress_cb=prog_cb,
             cancel_event=self.batch_cancel,
+            gapless=bool(job.options.get("gapless", True)),
+            sdm_order=job.options.get("sdm_order", "5th"),
+            dsd_preset=job.options.get("dsd_preset", "balanced"),
         )
 
     def _start_batch_queue(self):
@@ -2354,7 +3526,7 @@ class SacdBuilderApp(ctk.CTk):
             return
         pending = [j for j in self.batch_jobs if not j.status.startswith("Done")]
         if not pending:
-            messagebox.showinfo("Queue Empty", "Add one or more Author, Extract, or Shrink jobs to the queue first.")
+            messagebox.showinfo("Queue Empty", "Add one or more Author, Extract, Shrink, or 2064->2048 jobs to the queue first.")
             return
 
         self.batch_running = True
@@ -2412,6 +3584,16 @@ class SacdBuilderApp(ctk.CTk):
                             cancel_event=self.batch_cancel,
                             pcm_gain_db=job.options.get("pcm_gain_db", 0.0),
                             pcm_lpf_hz=job.options.get("pcm_lpf_hz", None),
+                            limiter_mode=job.options.get("limiter_mode", "off"),
+                            filename_template=job.options.get("filename_template", DEFAULT_FILENAME_TEMPLATE),
+                            write_replaygain=bool(job.options.get("write_replaygain", False)),
+                        )
+                    elif job.job_type == "clean2048":
+                        convert_2064_to_2048_iso(
+                            src_iso_path=job.source,
+                            out_iso_path=job.output,
+                            progress_cb=sub_prog,
+                            cancel_event=self.batch_cancel,
                         )
                     elif job.job_type == "shrink":
                         reauthor_sacd_iso(

@@ -1,6 +1,6 @@
 """
-CUE sheet parser (for splitting single-file album images into SACD tracks)
-and CUE sheet generator (for extracted SACD albums).
+CUE sheet parser (for splitting single-file album images into SACD tracks with INDEX 00 / PREGAP)
+and CUE sheet generator (multi-file and single-file gapless CUE sheets).
 """
 
 import os
@@ -24,12 +24,24 @@ class CueTrackSpec:
     end_sec: Optional[float]  # None means until end of audio file
     isrc: str = ""
     songwriter: str = ""
+    pregap_sec: float = 0.0
+    index00_sec: Optional[float] = None
 
 
 def _parse_cue_time(ts: str) -> float:
     """Parse MM:SS:FF (75 fps CD/SACD frames) to seconds."""
     m, s, f = (int(x) for x in ts.strip().split(":"))
     return m * 60.0 + s + f / 75.0
+
+
+def format_cue_time(seconds: float) -> str:
+    """Format seconds to MM:SS:FF (75 fps)."""
+    total_frames = max(0, int(round(seconds * 75.0)))
+    f = total_frames % 75
+    total_sec = total_frames // 75
+    s = total_sec % 60
+    m = total_sec // 60
+    return f"{m:02d}:{s:02d}:{f:02d}"
 
 
 def _unquote(s: str) -> str:
@@ -87,6 +99,8 @@ def parse_cue_sheet(cue_path: str) -> List[CueTrackSpec]:
                 "songwriter": "",
                 "isrc": "",
                 "start_sec": 0.0,
+                "index00_sec": None,
+                "pregap_sec": 0.0,
             }
         elif upper.startswith("TITLE "):
             val = _unquote(line[6:])
@@ -108,8 +122,14 @@ def parse_cue_sheet(cue_path: str) -> List[CueTrackSpec]:
                     cur_trk["composer"] = val
         elif upper.startswith("ISRC ") and cur_trk is not None:
             cur_trk["isrc"] = _unquote(line[5:]).replace("-", "").strip()[:12].upper()
+        elif upper.startswith("PREGAP ") and cur_trk is not None:
+            cur_trk["pregap_sec"] = _parse_cue_time(line[7:])
+        elif upper.startswith("INDEX 00 ") and cur_trk is not None:
+            cur_trk["index00_sec"] = _parse_cue_time(line[9:])
         elif upper.startswith("INDEX 01 ") and cur_trk is not None:
             cur_trk["start_sec"] = _parse_cue_time(line[9:])
+            if cur_trk["index00_sec"] is not None and cur_trk["start_sec"] > cur_trk["index00_sec"]:
+                cur_trk["pregap_sec"] = cur_trk["start_sec"] - cur_trk["index00_sec"]
 
     if cur_trk is not None:
         raw_tracks.append(cur_trk)
@@ -118,7 +138,9 @@ def parse_cue_sheet(cue_path: str) -> List[CueTrackSpec]:
     for i, trk in enumerate(raw_tracks):
         end_sec: Optional[float] = None
         if i + 1 < len(raw_tracks) and raw_tracks[i + 1]["file"] == trk["file"]:
-            end_sec = raw_tracks[i + 1]["start_sec"]
+            nxt = raw_tracks[i + 1]
+            # Stop before next track's INDEX 00 pre-gap if present, else its INDEX 01
+            end_sec = nxt["index00_sec"] if nxt["index00_sec"] is not None else nxt["start_sec"]
         specs.append(
             CueTrackSpec(
                 index=trk["index"],
@@ -134,6 +156,8 @@ def parse_cue_sheet(cue_path: str) -> List[CueTrackSpec]:
                 end_sec=end_sec,
                 isrc=trk["isrc"],
                 songwriter=trk["songwriter"],
+                pregap_sec=trk["pregap_sec"],
+                index00_sec=trk["index00_sec"],
             )
         )
     return specs
@@ -144,7 +168,7 @@ def write_cue_sheet(
     album_title: str,
     album_artist: str,
     year: int,
-    track_files: List[tuple],  # list of (filename, track_index, title, performer[, isrc[, songwriter]])
+    track_files: List[tuple],  # list of (filename, track_index, title, performer[, isrc[, songwriter[, pregap_sec]]])
     genre: str = "",
 ) -> str:
     """Write a standard multi-file CUE sheet for extracted tracks."""
@@ -160,6 +184,7 @@ def write_cue_sheet(
         fname, idx, title, performer = entry[0], entry[1], entry[2], entry[3]
         isrc = entry[4] if len(entry) > 4 else ""
         songwriter = entry[5] if len(entry) > 5 else ""
+        pregap_sec = float(entry[6]) if len(entry) > 6 and entry[6] else 0.0
         ext = os.path.splitext(fname)[1].lower()
         ftype = "WAVE" if ext == ".wav" else "BINARY"
         lines.append(f'FILE "{fname}" {ftype}')
@@ -171,8 +196,80 @@ def write_cue_sheet(
             lines.append(f'    SONGWRITER "{songwriter}"')
         if isrc:
             lines.append(f"    ISRC {isrc}")
+        if pregap_sec > 0.0:
+            lines.append(f"    PREGAP {format_cue_time(pregap_sec)}")
         lines.append("    INDEX 01 00:00:00")
 
     with open(cue_path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
+    return cue_path
+
+
+def format_single_file_cue_text(
+    audio_filename: str,
+    album_title: str,
+    album_artist: str,
+    year: int,
+    tracks: List[dict],  # {"index": int, "title": str, "performer": str, "isrc": str, "songwriter": str, "start_sec": float, "pregap_sec": float}
+    genre: str = "",
+    catalog: str = "",
+) -> str:
+    """Build single-file CUE sheet text with INDEX 00 / INDEX 01 timestamps."""
+    lines = []
+    if genre:
+        lines.append(f'REM GENRE "{genre}"')
+    if year:
+        lines.append(f"REM DATE {year}")
+    if catalog:
+        cat_digits = "".join(c for c in catalog if c.isdigit())
+        if len(cat_digits) == 13:
+            lines.append(f"CATALOG {cat_digits}")
+    lines.append(f'PERFORMER "{album_artist or "Unknown Artist"}"')
+    lines.append(f'TITLE "{album_title or "SACD Album"}"')
+
+    ext = os.path.splitext(audio_filename)[1].lower()
+    ftype = "WAVE" if ext == ".wav" else "BINARY"
+    lines.append(f'FILE "{audio_filename}" {ftype}')
+
+    for trk in tracks:
+        idx = int(trk["index"])
+        lines.append(f"  TRACK {idx:02d} AUDIO")
+        lines.append(f'    TITLE "{trk.get("title") or f"Track {idx:02d}"}"')
+        if trk.get("performer"):
+            lines.append(f'    PERFORMER "{trk["performer"]}"')
+        if trk.get("songwriter"):
+            lines.append(f'    SONGWRITER "{trk["songwriter"]}"')
+        if trk.get("isrc"):
+            lines.append(f'    ISRC {trk["isrc"]}')
+        pregap_s = float(trk.get("pregap_sec") or 0.0)
+        idx01_s = float(trk.get("start_sec") or 0.0)
+        if pregap_s > 0.0:
+            idx00_s = max(0.0, idx01_s - pregap_s)
+            lines.append(f"    INDEX 00 {format_cue_time(idx00_s)}")
+        lines.append(f"    INDEX 01 {format_cue_time(idx01_s)}")
+
+    return "\n".join(lines) + "\n"
+
+
+def write_single_file_cue_sheet(
+    cue_path: str,
+    audio_filename: str,
+    album_title: str,
+    album_artist: str,
+    year: int,
+    tracks: List[dict],
+    genre: str = "",
+    catalog: str = "",
+) -> str:
+    txt = format_single_file_cue_text(
+        audio_filename=audio_filename,
+        album_title=album_title,
+        album_artist=album_artist,
+        year=year,
+        tracks=tracks,
+        genre=genre,
+        catalog=catalog,
+    )
+    with open(cue_path, "w", encoding="utf-8") as f:
+        f.write(txt)
     return cue_path

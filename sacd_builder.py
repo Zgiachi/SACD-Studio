@@ -7,9 +7,13 @@ Supports:
 Generates a 2,048-byte/sector SACD ISO image from .dsf, .dff, or .wv tracks.
 """
 
+import os
 import struct
 from typing import List, Optional, Tuple
-from dsd_reader import DsdTrack, load_dsd_track
+
+import numpy as np
+
+from dsd_reader import DsdTrack, load_dsd_track, load_pcm_float32, modulate_pcm_to_dsd
 from dst_encoder import encode_track_to_dst
 
 SECTOR_SIZE = 2048
@@ -421,6 +425,8 @@ def _build_area_toc(
     track_frames: List[int],
     album_artist: str,
     use_dst: bool = False,
+    track_start_frames: Optional[List[int]] = None,
+    track_active_frames: Optional[List[int]] = None,
 ) -> bytes:
     # Reserve enough sectors for SACDTTxt if there are many tracks
     ttxt_entries = bytearray()
@@ -487,8 +493,10 @@ def _build_area_toc(
     toc[trl2 : trl2 + 8] = b"SACDTRL2"
     cur_frame = 0
     for i, fcnt in enumerate(track_frames):
-        sm, ss, sf = _frames_to_msf(cur_frame)
-        dm, ds, df = _frames_to_msf(fcnt)
+        s_frame = track_start_frames[i] if track_start_frames is not None else cur_frame
+        d_frame = track_active_frames[i] if track_active_frames is not None else fcnt
+        sm, ss, sf = _frames_to_msf(s_frame)
+        dm, ds, df = _frames_to_msf(d_frame)
         toc[trl2 + 0x008 + i * 4 : trl2 + 0x00C + i * 4] = bytes([sm, ss, sf, 0])
         toc[trl2 + 0x404 + i * 4 : trl2 + 0x408 + i * 4] = bytes([dm, ds, df, 0])
         cur_frame += fcnt
@@ -515,6 +523,10 @@ def _build_area_toc(
     return bytes(toc)
 
 
+def _is_pcm_file(path: str) -> bool:
+    return bool(path) and os.path.splitext(path)[1].lower() in (".flac", ".wav")
+
+
 def _prepare_area(
     tracks: List[DsdTrack],
     is_multichannel: bool,
@@ -525,6 +537,11 @@ def _prepare_area(
     progress_cb=None,
     use_dst: bool = False,
     cancel_event=None,
+    gapless: bool = True,
+    crossfade_sec: float = 0.0,
+    sdm_order: str = "5th",
+    sdm_dither: str = "tpdf",
+    dsd_preset: str = "balanced",
 ):
     channels = tracks[0].channels
     for t in tracks:
@@ -544,47 +561,192 @@ def _prepare_area(
     track_lsns = []
     track_sector_lens = []
     track_frames = []
+    track_start_frames = []
+    track_active_frames = []
 
     cur_lsn = audio_start_lsn
     cur_frame = 0
     area_label = f"{channels}ch" if is_multichannel else "Stereo"
     mode_label = "DST-encoding" if use_dst else "Packing"
+
+    pcm_sdm_states = None
+    pending_pcm: Optional[Tuple[int, np.ndarray]] = None
+    carry_ch: Optional[List[bytes]] = None
+    unit_bytes = DSD_FRAME_BYTES_PER_CH * (3 if (not use_dst and not is_multichannel) else 1)
+
     for idx, trk in enumerate(tracks):
         if cancel_event is not None and cancel_event.is_set():
             raise BuildCancelledError("Build cancelled by user.")
         if progress_cb:
             progress_cb(step_offset + idx, total_steps, f"{mode_label} {area_label} track {idx + 1}/{len(tracks)}: {trk.title}")
+
+        pregap_frames = max(0, int(round((trk.pregap_sec or 0.0) * 75.0)))
+        if pregap_frames > 0:
+            pcm_sdm_states = None
+
         active_trk = trk
         if not trk.channel_data:
             if not trk.source_path:
                 raise ValueError(f"Track '{trk.title}' has no audio data or source_path.")
-            active_trk = load_dsd_track(trk.source_path, start_sec=trk.start_sec, end_sec=trk.end_sec)
-            active_trk.title = trk.title
-            active_trk.artist = trk.artist
-            active_trk.composer = trk.composer
-            active_trk.songwriter = trk.songwriter
-            active_trk.arranger = trk.arranger
-            active_trk.isrc = trk.isrc
-            active_trk.genre = trk.genre
+
+            if _is_pcm_file(trk.source_path):
+                if pending_pcm is not None and pending_pcm[0] == idx:
+                    samples = pending_pcm[1]
+                    pending_pcm = None
+                else:
+                    samples = load_pcm_float32(
+                        trk.source_path,
+                        channels,
+                        start_sec=trk.start_sec,
+                        end_sec=trk.end_sec,
+                        dsd_preset=dsd_preset,
+                    )
+
+                if crossfade_sec > 0.0 and idx + 1 < len(tracks):
+                    nxt = tracks[idx + 1]
+                    if (
+                        not nxt.channel_data
+                        and _is_pcm_file(nxt.source_path)
+                        and (nxt.pregap_sec or 0.0) <= 0.0
+                    ):
+                        nxt_samples = load_pcm_float32(
+                            nxt.source_path,
+                            channels,
+                            start_sec=nxt.start_sec,
+                            end_sec=nxt.end_sec,
+                            dsd_preset=dsd_preset,
+                        )
+                        cf_n = min(int(round(crossfade_sec * 352800)), len(samples) // 3, len(nxt_samples) // 3)
+                        if cf_n > 0:
+                            theta = np.linspace(0.0, np.pi * 0.5, cf_n, dtype=np.float32)[:, None]
+                            samples = samples.copy()
+                            nxt_samples = nxt_samples.copy()
+                            samples[-cf_n:] = samples[-cf_n:] * np.cos(theta) + nxt_samples[:cf_n] * np.sin(theta)
+                            nxt_samples = nxt_samples[cf_n:]
+                        pending_pcm = (idx + 1, nxt_samples)
+
+                ch_data, pcm_sdm_states = modulate_pcm_to_dsd(
+                    samples,
+                    sdm_order=sdm_order,
+                    sdm_dither=sdm_dither,
+                    dsd_preset=dsd_preset,
+                    sdm_states=pcm_sdm_states if gapless else None,
+                )
+                active_trk = DsdTrack(
+                    title=trk.title,
+                    channels=channels,
+                    sample_rate=2822400,
+                    sample_count=len(ch_data[0]) * 8 if ch_data else 0,
+                    channel_data=ch_data,
+                    artist=trk.artist,
+                    album=trk.album,
+                    album_artist=trk.album_artist,
+                    composer=trk.composer,
+                    songwriter=trk.songwriter,
+                    arranger=trk.arranger,
+                    isrc=trk.isrc,
+                    year=trk.year,
+                    genre=trk.genre,
+                    source_path=trk.source_path,
+                    pregap_sec=trk.pregap_sec,
+                )
+            else:
+                pcm_sdm_states = None
+                active_trk = load_dsd_track(
+                    trk.source_path,
+                    start_sec=trk.start_sec,
+                    end_sec=trk.end_sec,
+                    sdm_order=sdm_order,
+                    sdm_dither=sdm_dither,
+                    dsd_preset=dsd_preset,
+                )
+                active_trk.title = trk.title
+                active_trk.artist = trk.artist
+                active_trk.composer = trk.composer
+                active_trk.songwriter = trk.songwriter
+                active_trk.arranger = trk.arranger
+                active_trk.isrc = trk.isrc
+                active_trk.genre = trk.genre
+                active_trk.pregap_sec = trk.pregap_sec
+        else:
+            pcm_sdm_states = None
+            active_trk = DsdTrack(
+                title=trk.title,
+                channels=trk.channels,
+                sample_rate=trk.sample_rate,
+                sample_count=trk.sample_count,
+                channel_data=list(trk.channel_data),
+                artist=trk.artist,
+                album=trk.album,
+                album_artist=trk.album_artist,
+                composer=trk.composer,
+                songwriter=trk.songwriter,
+                arranger=trk.arranger,
+                isrc=trk.isrc,
+                year=trk.year,
+                genre=trk.genre,
+                source_path=trk.source_path,
+                pregap_sec=trk.pregap_sec,
+            )
+
         if cancel_event is not None and cancel_event.is_set():
             raise BuildCancelledError("Build cancelled by user.")
+
+        # Apply carried sub-frame/group bytes or prepend INDEX 00 pre-gap silence
+        ch_bufs = list(active_trk.channel_data)
+        if pregap_frames > 0:
+            sil = b"\x69" * (pregap_frames * DSD_FRAME_BYTES_PER_CH)
+            ch_bufs = [sil + c for c in ch_bufs]
+            carry_ch = None
+        elif carry_ch is not None and len(carry_ch) == channels:
+            ch_bufs = [carry_ch[c] + ch_bufs[c] for c in range(channels)]
+            carry_ch = None
+
+        # Gapless alignment: carry fractional frame/group bytes into next track if next has no pre-gap
+        if gapless and idx + 1 < len(tracks) and (tracks[idx + 1].pregap_sec or 0.0) <= 0.0:
+            min_len = min(len(c) for c in ch_bufs)
+            aligned_len = (min_len // unit_bytes) * unit_bytes
+            if aligned_len >= unit_bytes:
+                carry_ch = [c[aligned_len:min_len] for c in ch_bufs]
+                ch_bufs = [c[:aligned_len] for c in ch_bufs]
+            else:
+                carry_ch = None
+        else:
+            carry_ch = None
+
+        active_trk.channel_data = ch_bufs
+        active_trk.sample_count = min(len(c) for c in ch_bufs) * 8 if ch_bufs else 0
+
         if use_dst:
             data, fcnt = _pack_track_dst(active_trk, cur_frame)
         elif is_multichannel:
             data, fcnt = _pack_track_multichannel(active_trk, cur_frame)
         else:
             data, fcnt = _pack_track_stereo_3_in_14(active_trk, cur_frame)
+
         slen = len(data) // SECTOR_SIZE
         packed_tracks.append(data)
         track_lsns.append(cur_lsn)
         track_sector_lens.append(slen)
         track_frames.append(fcnt)
+        track_start_frames.append(cur_frame + pregap_frames)
+        track_active_frames.append(max(0, fcnt - pregap_frames))
         cur_lsn += slen
         cur_frame += fcnt
 
     toc2_lsn = cur_lsn
     area_toc = _build_area_toc(
-        is_multichannel, channels, audio_start_lsn, tracks, track_lsns, track_sector_lens, track_frames, album_artist, use_dst=use_dst
+        is_multichannel,
+        channels,
+        audio_start_lsn,
+        tracks,
+        track_lsns,
+        track_sector_lens,
+        track_frames,
+        album_artist,
+        use_dst=use_dst,
+        track_start_frames=track_start_frames,
+        track_active_frames=track_active_frames,
     )
     next_lsn = toc2_lsn + toc_sectors
     return {
@@ -613,10 +775,16 @@ def build_sacd_iso(
     publisher: str = "",
     copyright_str: str = "",
     cancel_event=None,
+    gapless: bool = True,
+    crossfade_sec: float = 0.0,
+    sdm_order: str = "5th",
+    sdm_dither: str = "tpdf",
+    dsd_preset: str = "balanced",
 ):
     """
     Build an SACD ISO from stereo tracks (`tracks`), multichannel tracks (`mch_tracks`), or both.
-    If `use_dst=True`, compresses audio frames with DST (Direct Stream Transfer) via cladst.
+    Supports DST compression, gapless authoring, PCM crossfades, INDEX 00 pre-gaps,
+    and selectable SDM order/dither + DSD downsampling quality presets.
     """
     stereo_list: List[DsdTrack] = []
     mch_list: List[DsdTrack] = list(mch_tracks) if mch_tracks else []
@@ -638,11 +806,19 @@ def build_sacd_iso(
     area2 = None
 
     if stereo_list:
-        area1 = _prepare_area(stereo_list, False, cur_lsn, album_artist, 0, total_steps, progress_cb, use_dst=use_dst, cancel_event=cancel_event)
+        area1 = _prepare_area(
+            stereo_list, False, cur_lsn, album_artist, 0, total_steps, progress_cb,
+            use_dst=use_dst, cancel_event=cancel_event, gapless=gapless,
+            crossfade_sec=crossfade_sec, sdm_order=sdm_order, sdm_dither=sdm_dither, dsd_preset=dsd_preset,
+        )
         cur_lsn = area1["next_lsn"]
 
     if mch_list:
-        area2 = _prepare_area(mch_list, True, cur_lsn, album_artist, len(stereo_list), total_steps, progress_cb, use_dst=use_dst, cancel_event=cancel_event)
+        area2 = _prepare_area(
+            mch_list, True, cur_lsn, album_artist, len(stereo_list), total_steps, progress_cb,
+            use_dst=use_dst, cancel_event=cancel_event, gapless=gapless,
+            crossfade_sec=crossfade_sec, sdm_order=sdm_order, sdm_dither=sdm_dither, dsd_preset=dsd_preset,
+        )
         cur_lsn = area2["next_lsn"]
 
     if cancel_event is not None and cancel_event.is_set():

@@ -13,14 +13,27 @@ import re
 import shutil
 import struct
 import subprocess
-import sys
 import tempfile
 from dataclasses import dataclass, field
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
-from cue_utils import write_cue_sheet
+from cue_utils import format_single_file_cue_text, write_cue_sheet, write_single_file_cue_sheet
 from dst_encoder import _find_cladst
+from flac_utils import (
+    build_flac_cuesheet_block,
+    read_flac_streaminfo,
+    update_apev2_tags,
+    update_flac_metadata,
+)
+from loudness import (
+    LoudnessInfo,
+    compute_album_replaygain,
+    format_rg_gain,
+    format_rg_peak,
+    scan_audio_loudness,
+)
 from sacd_builder import genre_name_from_index
+from tools_manager import find_tool_binary
 
 _BIT_REV = bytes(int(f"{b:08b}"[::-1], 2) for b in range(256))
 _DSF_BLOCK = 4096
@@ -31,6 +44,14 @@ _DFF_CH_IDS = {
     5: [b"SLFT", b"SRGT", b"C   ", b"LS  ", b"RS  "],
     6: [b"SLFT", b"SRGT", b"C   ", b"LFE ", b"LS  ", b"RS  "],
 }
+
+DEFAULT_FILENAME_TEMPLATE = "{track:02d} - {title}"
+FILENAME_TEMPLATE_PRESETS = [
+    "{track:02d} - {title}",
+    "{track:02d} - {artist} - {title}",
+    "{album_artist} - {album} ({year})/{track:02d} - {title}",
+    "{album}/{area}/{track:02d} - {title}",
+]
 
 
 @dataclass
@@ -46,6 +67,7 @@ class SacdTrackInfo:
     arranger: str = ""
     isrc: str = ""
     start_time_str: str = ""
+    pregap_sec: float = 0.0
 
 
 @dataclass
@@ -88,16 +110,7 @@ class SacdDiscInfo:
 
 
 def find_wavpack() -> Optional[str]:
-    candidates = []
-    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
-        candidates.append(os.path.join(sys._MEIPASS, "bin", "wavpack.exe"))
-        candidates.append(os.path.join(sys._MEIPASS, "wavpack.exe"))
-    here = os.path.dirname(os.path.abspath(__file__))
-    candidates.append(os.path.join(here, "bin", "wavpack.exe"))
-    for c in candidates:
-        if os.path.isfile(c):
-            return c
-    return shutil.which("wavpack")
+    return find_tool_binary("wavpack")
 
 
 def _decode_sacd_str(raw: bytes, charset_code: int) -> str:
@@ -110,21 +123,7 @@ def _decode_sacd_str(raw: bytes, charset_code: int) -> str:
 
 
 def find_ffmpeg() -> Optional[str]:
-    candidates = []
-    if getattr(sys, "frozen", False):
-        exe_dir = os.path.dirname(sys.executable)
-        candidates.append(os.path.join(exe_dir, "bin", "ffmpeg.exe"))
-        candidates.append(os.path.join(exe_dir, "ffmpeg.exe"))
-        if hasattr(sys, "_MEIPASS"):
-            candidates.append(os.path.join(sys._MEIPASS, "bin", "ffmpeg.exe"))
-            candidates.append(os.path.join(sys._MEIPASS, "ffmpeg.exe"))
-    here = os.path.dirname(os.path.abspath(__file__))
-    candidates.append(os.path.join(here, "bin", "ffmpeg.exe"))
-    candidates.append(r"C:\ffmpeg\bin\ffmpeg.exe")
-    for c in candidates:
-        if os.path.isfile(c):
-            return c
-    return shutil.which("ffmpeg")
+    return find_tool_binary("ffmpeg")
 
 
 def find_cover_art_near(path: str) -> Optional[str]:
@@ -148,6 +147,55 @@ def find_cover_art_near(path: str) -> Optional[str]:
 def _safe_filename(name: str) -> str:
     cleaned = re.sub(r'[\\/:*?"<>|]+', "_", name).strip(". ")
     return cleaned or "track"
+
+
+def format_track_output_path(
+    output_dir: str,
+    template: str,
+    disc: SacdDiscInfo,
+    area: SacdAreaInfo,
+    track: SacdTrackInfo,
+    ext: str,
+) -> str:
+    """
+    Render a dynamic folder/filename template safely under `output_dir`,
+    sanitizing path components and preventing directory traversal (`..`).
+    """
+    tpl = (template or DEFAULT_FILENAME_TEMPLATE).strip() or DEFAULT_FILENAME_TEMPLATE
+    tokens = {
+        "track": track.index,
+        "title": track.title or f"Track {track.index:02d}",
+        "artist": track.performer or disc.album_artist or "Unknown Artist",
+        "performer": track.performer or disc.album_artist or "Unknown Artist",
+        "album": disc.album_title or "SACD Album",
+        "album_artist": disc.album_artist or "Unknown Artist",
+        "year": str(disc.year) if disc.year else "0000",
+        "genre": disc.genre or "Unknown",
+        "catalog": disc.catalog or "SACD",
+        "area": area.name,
+        "composer": track.composer or "",
+        "isrc": track.isrc or "",
+    }
+    safe_tokens = {
+        k: (_safe_filename(str(v)) if not isinstance(v, int) else v)
+        for k, v in tokens.items()
+    }
+    try:
+        rendered = tpl.format(**safe_tokens)
+    except Exception:
+        rendered = f"{track.index:02d} - {_safe_filename(track.title)}"
+
+    parts = [p for p in re.split(r"[\\/]+", rendered) if p and p not in (".", "..")]
+    if not parts:
+        parts = [f"{track.index:02d} - {_safe_filename(track.title)}"]
+    clean_parts = [_safe_filename(p) for p in parts]
+    rel = os.path.join(*clean_parts)
+    ext_clean = ext.lstrip(".").lower()
+    full_path = os.path.abspath(os.path.join(output_dir, f"{rel}.{ext_clean}"))
+    base_abs = os.path.abspath(output_dir)
+    if os.path.commonpath([base_abs, full_path]) != base_abs:
+        full_path = os.path.join(base_abs, f"{track.index:02d} - {_safe_filename(track.title)}.{ext_clean}")
+    return full_path
 
 
 def _read_sectors(f, sec_sz: int, data_off: int, lsn: int, count: int = 1) -> bytes:
@@ -228,11 +276,17 @@ def inspect_sacd_iso(iso_path: str) -> SacdDiscInfo:
             ttxt = toc[ttxt_off * 2048 :] if (ttxt_off and ttxt_off < sz) else b""
 
             tracks: List[SacdTrackInfo] = []
+            prev_end_frames = 0
             for i in range(tcnt):
                 lsn_s = struct.unpack(">I", trl1[0x008 + i * 4 : 0x00C + i * 4])[0]
                 lsn_l = struct.unpack(">I", trl1[0x404 + i * 4 : 0x408 + i * 4])[0]
                 sm, ss, sf, _ = trl2[0x008 + i * 4 : 0x00C + i * 4]
                 dm, ds, df, _ = trl2[0x404 + i * 4 : 0x408 + i * 4]
+                start_frames = (sm * 60 + ss) * 75 + sf
+                dur_frames = (dm * 60 + ds) * 75 + df
+                pregap_frames = max(0, start_frames - prev_end_frames)
+                pregap_sec = pregap_frames / 75.0
+                prev_end_frames = start_frames + dur_frames
                 dur = dm * 60 + ds + df / 75.0
                 start_tc = f"{sm:02d}:{ss:02d}:{sf:02d}"
 
@@ -288,6 +342,7 @@ def inspect_sacd_iso(iso_path: str) -> SacdDiscInfo:
                         arranger=arranger,
                         isrc=isrc,
                         start_time_str=start_tc,
+                        pregap_sec=pregap_sec,
                     )
                 )
 
@@ -432,8 +487,12 @@ def _build_id3v2(
     return b"ID3\x03\x00\x00" + syncsafe + body
 
 
-def _build_pcm_af_filter(pcm_gain_db: float = 0.0, pcm_lpf_hz: Optional[int] = None) -> Optional[str]:
-    """Build FFmpeg -af filter chain for DSD->PCM ultrasonic low-pass filtering and gain boost."""
+def _build_pcm_af_filter(
+    pcm_gain_db: float = 0.0,
+    pcm_lpf_hz: Optional[int] = None,
+    limiter_mode: str = "off",
+) -> Optional[str]:
+    """Build FFmpeg -af filter chain for DSD->PCM ultrasonic LPF, gain boost, and True-Peak limiter."""
     filters: List[str] = []
     if pcm_lpf_hz and pcm_lpf_hz > 0:
         # Cascaded 2-pole Butterworth low-pass (24 dB/oct) applied at 352.8 kHz prior to resampling
@@ -442,6 +501,9 @@ def _build_pcm_af_filter(pcm_gain_db: float = 0.0, pcm_lpf_hz: Optional[int] = N
         filters.append(f"lowpass=f={hz}:p=2")
     if pcm_gain_db and abs(pcm_gain_db) > 1e-6:
         filters.append(f"volume={pcm_gain_db:g}dB")
+    if (limiter_mode or "off").lower() == "limiter":
+        # -0.1 dBFS ceiling (10^(-0.1/20) = 0.98855), level=0 disables automatic input pre-gain
+        filters.append("alimiter=limit=0.98855:attack=1.5:release=50:level=0:asc=1")
     return ",".join(filters) if filters else None
 
 
@@ -522,6 +584,76 @@ def _write_dff(frames: List[bytes], channels: int, sample_rate: int, out_path: s
         f.write(b"FRM8" + struct.pack(">Q", len(body)) + body)
 
 
+def _produce_dsf_from_frames(
+    frames: List[bytes],
+    is_dst: bool,
+    channels: int,
+    sample_rate: int,
+    target_dsf: str,
+    id3: bytes,
+) -> None:
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if not is_dst:
+        _write_dsf_from_interleaved_frames(frames, channels, sample_rate, target_dsf, id3)
+    else:
+        cladst = _find_cladst()
+        with tempfile.TemporaryDirectory(prefix="sacd_ext_") as tmp:
+            tmp_dst_dff = os.path.join(tmp, "dst.dff")
+            _write_dff(frames, channels, sample_rate, tmp_dst_dff, is_dst=True)
+            res = subprocess.run(
+                [cladst, "-d", "-f", tmp_dst_dff, target_dsf],
+                capture_output=True,
+                text=True,
+                creationflags=creation_flags,
+            )
+            if res.returncode != 0 or not os.path.isfile(target_dsf):
+                raise RuntimeError(f"DST decode failed: {(res.stderr or res.stdout).strip()}")
+        _append_id3_to_dsf(target_dsf, id3)
+
+
+def scan_sacd_track_loudness(
+    disc: SacdDiscInfo,
+    area: SacdAreaInfo,
+    track: SacdTrackInfo,
+    pcm_lpf_hz: Optional[int] = 30000,
+) -> LoudnessInfo:
+    """Decode one SACD track to a temporary DSF and scan LUFS + True Peak via FFmpeg ebur128."""
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        raise FileNotFoundError("ffmpeg not found (required for loudness / true-peak scanning).")
+    frames, is_dst = _extract_raw_frames(disc, track.start_lsn, track.length_lsn)
+    if not frames:
+        raise ValueError(f"No audio frames found for track {track.index} ({track.title}).")
+    af_prefix = _build_pcm_af_filter(0.0, pcm_lpf_hz, "off")
+    with tempfile.TemporaryDirectory(prefix="sacd_lufs_") as tmp:
+        tmp_dsf = os.path.join(tmp, "scan.dsf")
+        _produce_dsf_from_frames(frames, is_dst, area.channels, area.sample_rate, tmp_dsf, b"")
+        return scan_audio_loudness(tmp_dsf, af_prefix=af_prefix, ffmpeg_path=ffmpeg)
+
+
+def scan_sacd_area_loudness(
+    disc: SacdDiscInfo,
+    area: SacdAreaInfo,
+    tracks: List[SacdTrackInfo],
+    pcm_lpf_hz: Optional[int] = 30000,
+    progress_cb=None,
+    cancel_event=None,
+) -> Tuple[List[LoudnessInfo], float, float]:
+    """Scan LUFS / True Peak across multiple tracks and compute Album ReplayGain."""
+    results: List[LoudnessInfo] = []
+    total = len(tracks)
+    for idx, trk in enumerate(tracks):
+        if cancel_event is not None and cancel_event.is_set():
+            raise ExtractCancelledError("Loudness scan cancelled by user.")
+        if progress_cb:
+            progress_cb(idx, total, f"Scanning LUFS / True Peak {idx + 1}/{total}: {trk.title}")
+        results.append(scan_sacd_track_loudness(disc, area, trk, pcm_lpf_hz=pcm_lpf_hz))
+    alb_gain, alb_peak = compute_album_replaygain(results)
+    if progress_cb:
+        progress_cb(total, total, f"Loudness scan complete (Album RG: {alb_gain:+.2f} dB, Peak: {alb_peak:.4f}).")
+    return results, alb_gain, alb_peak
+
+
 def extract_sacd_track(
     disc: SacdDiscInfo,
     area: SacdAreaInfo,
@@ -532,18 +664,21 @@ def extract_sacd_track(
     cover_path: Optional[str] = None,
     pcm_gain_db: float = 0.0,
     pcm_lpf_hz: Optional[int] = None,
+    limiter_mode: str = "off",
+    filename_template: Optional[str] = None,
+    embed_cue: bool = False,
 ) -> str:
     """
     Extract a single track from an SACD ISO.
     fmt: 'dsf', 'dff', 'wv', 'flac', or 'wav'
-    pcm_gain_db: optional gain boost in dB (+0, +3, +6) for FLAC/WAV output
-    pcm_lpf_hz: optional ultrasonic low-pass cutoff in Hz (24000, 30000, 40000, or None) for FLAC/WAV
+    limiter_mode: 'off', 'limiter' (-0.1 dBFS ceiling), or 'auto_safe' (headroom-clamped gain)
     Returns the output file path.
     """
-    os.makedirs(output_dir, exist_ok=True)
     fmt = fmt.lower()
-    stem = f"{track.index:02d} - {_safe_filename(track.title)}"
-    out_path = os.path.join(output_dir, f"{stem}.{fmt}")
+    out_path = format_track_output_path(
+        output_dir, filename_template or DEFAULT_FILENAME_TEMPLATE, disc, area, track, fmt
+    )
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
 
     frames, is_dst = _extract_raw_frames(disc, track.start_lsn, track.length_lsn)
     if not frames:
@@ -566,26 +701,8 @@ def extract_sacd_track(
 
     creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
-    def _produce_dsf(target_dsf: str) -> None:
-        if not is_dst:
-            _write_dsf_from_interleaved_frames(frames, area.channels, area.sample_rate, target_dsf, id3)
-        else:
-            cladst = _find_cladst()
-            with tempfile.TemporaryDirectory(prefix="sacd_ext_") as tmp:
-                tmp_dst_dff = os.path.join(tmp, "dst.dff")
-                _write_dff(frames, area.channels, area.sample_rate, tmp_dst_dff, is_dst=True)
-                res = subprocess.run(
-                    [cladst, "-d", "-f", tmp_dst_dff, target_dsf],
-                    capture_output=True,
-                    text=True,
-                    creationflags=creation_flags,
-                )
-                if res.returncode != 0 or not os.path.isfile(target_dsf):
-                    raise RuntimeError(f"DST decode failed: {(res.stderr or res.stdout).strip()}")
-            _append_id3_to_dsf(target_dsf, id3)
-
     if fmt == "dsf":
-        _produce_dsf(out_path)
+        _produce_dsf_from_frames(frames, is_dst, area.channels, area.sample_rate, out_path, id3)
     elif fmt == "dff":
         if not is_dst:
             _write_dff(frames, area.channels, area.sample_rate, out_path, is_dst=False, title=track.title, artist=track.performer)
@@ -605,10 +722,10 @@ def extract_sacd_track(
     elif fmt == "wv":
         wavpack = find_wavpack()
         if not wavpack:
-            raise FileNotFoundError("wavpack.exe not found (required for WavPack .wv output).")
+            raise FileNotFoundError("wavpack not found (required for WavPack .wv output).")
         with tempfile.TemporaryDirectory(prefix="sacd_wv_out_") as tmp:
             tmp_dsf = os.path.join(tmp, "track.dsf")
-            _produce_dsf(tmp_dsf)
+            _produce_dsf_from_frames(frames, is_dst, area.channels, area.sample_rate, tmp_dsf, id3)
             wv_tags = [
                 "-w", f"Title={track.title}",
                 "-w", f"Artist={track.performer or disc.album_artist}",
@@ -636,11 +753,21 @@ def extract_sacd_track(
     elif fmt in ("flac", "wav"):
         ffmpeg = find_ffmpeg()
         if not ffmpeg:
-            raise FileNotFoundError("ffmpeg.exe not found (required for FLAC/WAV output).")
+            raise FileNotFoundError("ffmpeg not found (required for FLAC/WAV output).")
         with tempfile.TemporaryDirectory(prefix="sacd_pcm_") as tmp:
             tmp_dsf = os.path.join(tmp, "track.dsf")
-            _produce_dsf(tmp_dsf)
-            codec_args = ["-c:a", "flac", "-sample_fmt", "s32"] if fmt == "flac" else ["-c:a", "pcm_s24le"]
+            _produce_dsf_from_frames(frames, is_dst, area.channels, area.sample_rate, tmp_dsf, id3)
+
+            eff_gain_db = pcm_gain_db
+            lim_mode = (limiter_mode or "off").lower()
+            if lim_mode == "auto_safe" and eff_gain_db > 0:
+                lpf_prefix = _build_pcm_af_filter(0.0, pcm_lpf_hz, "off")
+                li = scan_audio_loudness(tmp_dsf, af_prefix=lpf_prefix, ffmpeg_path=ffmpeg)
+                safe_headroom = max(0.0, round(-0.1 - li.true_peak_dbfs, 2))
+                eff_gain_db = min(eff_gain_db, safe_headroom)
+                lim_mode = "off"
+
+            codec_args = ["-c:a", "flac", "-sample_fmt", "s32", "-bits_per_raw_sample", "24"] if fmt == "flac" else ["-c:a", "pcm_s24le"]
             meta_args = [
                 "-metadata", f"title={track.title}",
                 "-metadata", f"artist={track.performer or disc.album_artist}",
@@ -649,6 +776,8 @@ def extract_sacd_track(
             ]
             if disc.year:
                 meta_args += ["-metadata", f"date={disc.year}"]
+            if disc.genre:
+                meta_args += ["-metadata", f"genre={disc.genre}"]
             if track.composer:
                 meta_args += ["-metadata", f"composer={track.composer}"]
             if track.songwriter:
@@ -661,7 +790,174 @@ def extract_sacd_track(
             cmd = [ffmpeg, "-y", "-v", "error", "-i", tmp_dsf]
             if fmt == "flac" and resolved_cover:
                 cmd += ["-i", resolved_cover, "-map", "0:a", "-map", "1:v", "-c:v", "copy", "-disposition:v", "attached_pic"]
-            af_chain = _build_pcm_af_filter(pcm_gain_db=pcm_gain_db, pcm_lpf_hz=pcm_lpf_hz)
+            af_chain = _build_pcm_af_filter(pcm_gain_db=eff_gain_db, pcm_lpf_hz=pcm_lpf_hz, limiter_mode=lim_mode)
+            if af_chain:
+                cmd += ["-af", af_chain]
+            cmd += ["-ar", str(pcm_rate)] + codec_args + meta_args + [out_path]
+            res = subprocess.run(cmd, capture_output=True, text=True, creationflags=creation_flags)
+            if res.returncode != 0 or not os.path.isfile(out_path):
+                raise RuntimeError(f"FFmpeg PCM conversion failed: {(res.stderr or res.stdout).strip()}")
+
+            if fmt == "flac" and embed_cue:
+                sr, _ch, _bps, total_samples = read_flac_streaminfo(out_path)
+                pregap_samp = int(round((track.pregap_sec or 0.0) * sr))
+                cue_txt = format_single_file_cue_text(
+                    audio_filename=os.path.basename(out_path),
+                    album_title=disc.album_title,
+                    album_artist=disc.album_artist,
+                    year=disc.year,
+                    tracks=[{
+                        "index": track.index,
+                        "title": track.title,
+                        "performer": track.performer or disc.album_artist,
+                        "isrc": track.isrc,
+                        "songwriter": track.songwriter,
+                        "start_sec": track.pregap_sec or 0.0,
+                        "pregap_sec": track.pregap_sec or 0.0,
+                    }],
+                    genre=disc.genre,
+                    catalog=disc.catalog,
+                )
+                cs_blk = build_flac_cuesheet_block(
+                    disc.catalog, sr, total_samples,
+                    [{"number": track.index, "offset_samples": 0, "isrc": track.isrc, "pregap_samples": pregap_samp}],
+                )
+                update_flac_metadata(out_path, extra_vorbis_tags={"CUESHEET": cue_txt}, cuesheet_block=cs_blk)
+    else:
+        raise ValueError(f"Unsupported output format: {fmt}")
+
+    return out_path
+
+
+class ExtractCancelledError(Exception):
+    pass
+
+
+def _extract_single_file_album(
+    disc: SacdDiscInfo,
+    area: SacdAreaInfo,
+    tracks: List[SacdTrackInfo],
+    output_dir: str,
+    fmt: str,
+    pcm_rate: int,
+    generate_cue: bool,
+    progress_cb,
+    cancel_event,
+    resolved_cover: Optional[str],
+    pcm_gain_db: float,
+    pcm_lpf_hz: Optional[int],
+    limiter_mode: str,
+    write_replaygain: bool,
+    embed_cue: bool,
+) -> List[str]:
+    os.makedirs(output_dir, exist_ok=True)
+    album_stem = _safe_filename(disc.album_title or "SACD Album")
+    out_path = os.path.join(output_dir, f"{album_stem}.{fmt}")
+    total = len(tracks) + 1
+
+    all_frames: List[bytes] = []
+    cue_specs: List[dict] = []
+    cum_frames = 0
+    is_dst = area.is_dst
+
+    for idx, trk in enumerate(tracks):
+        if cancel_event is not None and cancel_event.is_set():
+            raise ExtractCancelledError("Extraction cancelled by user.")
+        if progress_cb:
+            progress_cb(idx, total, f"Reading track {idx + 1}/{len(tracks)} for gapless album: {trk.title}")
+        frames, trk_dst = _extract_raw_frames(disc, trk.start_lsn, trk.length_lsn)
+        if not frames:
+            raise ValueError(f"No audio frames found for track {trk.index} ({trk.title}).")
+        is_dst = trk_dst
+        pregap_frames = int(round((trk.pregap_sec or 0.0) * 75.0))
+        if pregap_frames >= len(frames):
+            pregap_frames = 0
+        cue_specs.append({
+            "index": trk.index,
+            "title": trk.title,
+            "performer": trk.performer or disc.album_artist,
+            "isrc": trk.isrc,
+            "songwriter": trk.songwriter,
+            "index00_frames": cum_frames,
+            "start_sec": (cum_frames + pregap_frames) / 75.0,
+            "pregap_sec": pregap_frames / 75.0,
+        })
+        all_frames.extend(frames)
+        cum_frames += len(frames)
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise ExtractCancelledError("Extraction cancelled by user.")
+    if progress_cb:
+        progress_cb(len(tracks), total, f"Writing gapless album .{fmt}: {os.path.basename(out_path)}")
+
+    id3 = _build_id3v2(
+        title=disc.album_title,
+        artist=disc.album_artist,
+        album=disc.album_title,
+        composer="",
+        year=disc.year,
+        track_num=1,
+        total_tracks=1,
+        cover_path=resolved_cover,
+    )
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+    wv_loudness = None
+    if fmt == "dsf":
+        _produce_dsf_from_frames(all_frames, is_dst, area.channels, area.sample_rate, out_path, id3)
+    elif fmt == "dff":
+        if not is_dst:
+            _write_dff(all_frames, area.channels, area.sample_rate, out_path, is_dst=False, title=disc.album_title, artist=disc.album_artist)
+        else:
+            cladst = _find_cladst()
+            with tempfile.TemporaryDirectory(prefix="sacd_ext_alb_") as tmp:
+                tmp_dst = os.path.join(tmp, "dst.dff")
+                _write_dff(all_frames, area.channels, area.sample_rate, tmp_dst, is_dst=True)
+                res = subprocess.run([cladst, "-d", "-f", tmp_dst, out_path], capture_output=True, text=True, creationflags=creation_flags)
+                if res.returncode != 0 or not os.path.isfile(out_path):
+                    raise RuntimeError(f"DST decode to DFF failed: {(res.stderr or res.stdout).strip()}")
+    elif fmt == "wv":
+        wavpack = find_wavpack()
+        if not wavpack:
+            raise FileNotFoundError("wavpack not found (required for WavPack .wv output).")
+        with tempfile.TemporaryDirectory(prefix="sacd_wv_alb_") as tmp:
+            tmp_dsf = os.path.join(tmp, "album.dsf")
+            _produce_dsf_from_frames(all_frames, is_dst, area.channels, area.sample_rate, tmp_dsf, id3)
+            if write_replaygain:
+                wv_loudness = scan_audio_loudness(tmp_dsf, af_prefix="lowpass=f=30000:p=2")
+            wv_tags = ["-w", f"Title={disc.album_title}", "-w", f"Artist={disc.album_artist}", "-w", f"Album={disc.album_title}"]
+            if disc.year:
+                wv_tags += ["-w", f"Year={disc.year}"]
+            res = subprocess.run([wavpack, "-y", "-q"] + wv_tags + [tmp_dsf, "-o", out_path], capture_output=True, text=True, creationflags=creation_flags)
+            if res.returncode != 0 or not os.path.isfile(out_path):
+                raise RuntimeError(f"WavPack encoding failed: {(res.stderr or res.stdout).strip()}")
+    elif fmt in ("flac", "wav"):
+        ffmpeg = find_ffmpeg()
+        if not ffmpeg:
+            raise FileNotFoundError("ffmpeg not found (required for FLAC/WAV output).")
+        with tempfile.TemporaryDirectory(prefix="sacd_pcm_alb_") as tmp:
+            tmp_dsf = os.path.join(tmp, "album.dsf")
+            _produce_dsf_from_frames(all_frames, is_dst, area.channels, area.sample_rate, tmp_dsf, id3)
+
+            eff_gain = pcm_gain_db
+            lim_mode = (limiter_mode or "off").lower()
+            if lim_mode == "auto_safe" and eff_gain > 0:
+                lpf_prefix = _build_pcm_af_filter(0.0, pcm_lpf_hz, "off")
+                li = scan_audio_loudness(tmp_dsf, af_prefix=lpf_prefix, ffmpeg_path=ffmpeg)
+                eff_gain = min(eff_gain, max(0.0, round(-0.1 - li.true_peak_dbfs, 2)))
+                lim_mode = "off"
+
+            codec_args = ["-c:a", "flac", "-sample_fmt", "s32", "-bits_per_raw_sample", "24"] if fmt == "flac" else ["-c:a", "pcm_s24le"]
+            meta_args = ["-metadata", f"title={disc.album_title}", "-metadata", f"artist={disc.album_artist}", "-metadata", f"album={disc.album_title}"]
+            if disc.year:
+                meta_args += ["-metadata", f"date={disc.year}"]
+            if disc.genre:
+                meta_args += ["-metadata", f"genre={disc.genre}"]
+
+            cmd = [ffmpeg, "-y", "-v", "error", "-i", tmp_dsf]
+            if fmt == "flac" and resolved_cover:
+                cmd += ["-i", resolved_cover, "-map", "0:a", "-map", "1:v", "-c:v", "copy", "-disposition:v", "attached_pic"]
+            af_chain = _build_pcm_af_filter(pcm_gain_db=eff_gain, pcm_lpf_hz=pcm_lpf_hz, limiter_mode=lim_mode)
             if af_chain:
                 cmd += ["-af", af_chain]
             cmd += ["-ar", str(pcm_rate)] + codec_args + meta_args + [out_path]
@@ -671,11 +967,72 @@ def extract_sacd_track(
     else:
         raise ValueError(f"Unsupported output format: {fmt}")
 
-    return out_path
+    if resolved_cover:
+        ext_img = os.path.splitext(resolved_cover)[1].lower()
+        dst_cover = os.path.join(output_dir, f"Cover{ext_img}")
+        if os.path.abspath(resolved_cover) != os.path.abspath(dst_cover):
+            try:
+                shutil.copy2(resolved_cover, dst_cover)
+            except OSError:
+                pass
 
+    cue_text = format_single_file_cue_text(
+        audio_filename=os.path.basename(out_path),
+        album_title=disc.album_title,
+        album_artist=disc.album_artist,
+        year=disc.year,
+        tracks=cue_specs,
+        genre=disc.genre,
+        catalog=disc.catalog,
+    )
+    if generate_cue:
+        write_single_file_cue_sheet(
+            os.path.join(output_dir, f"{album_stem}.cue"),
+            audio_filename=os.path.basename(out_path),
+            album_title=disc.album_title,
+            album_artist=disc.album_artist,
+            year=disc.year,
+            tracks=cue_specs,
+            genre=disc.genre,
+            catalog=disc.catalog,
+        )
 
-class ExtractCancelledError(Exception):
-    pass
+    rg_tags: Dict[str, str] = {}
+    if write_replaygain and fmt in ("flac", "wv"):
+        li = wv_loudness if (fmt == "wv" and wv_loudness is not None) else scan_audio_loudness(out_path)
+        g_str = format_rg_gain(li.replaygain_db)
+        p_str = format_rg_peak(li.peak_linear)
+        rg_tags = {
+            "REPLAYGAIN_TRACK_GAIN": g_str,
+            "REPLAYGAIN_TRACK_PEAK": p_str,
+            "REPLAYGAIN_ALBUM_GAIN": g_str,
+            "REPLAYGAIN_ALBUM_PEAK": p_str,
+        }
+
+    if fmt == "flac":
+        extra_vc = dict(rg_tags)
+        cs_blk = None
+        if embed_cue:
+            sr, _ch, _bps, total_samples = read_flac_streaminfo(out_path)
+            extra_vc["CUESHEET"] = cue_text
+            blk_tracks = [
+                {
+                    "number": sp["index"],
+                    "offset_samples": int(round((sp["index00_frames"] / 75.0) * sr)),
+                    "isrc": sp["isrc"],
+                    "pregap_samples": int(round(sp["pregap_sec"] * sr)),
+                }
+                for sp in cue_specs
+            ]
+            cs_blk = build_flac_cuesheet_block(disc.catalog, sr, total_samples, blk_tracks)
+        if extra_vc or cs_blk is not None:
+            update_flac_metadata(out_path, extra_vorbis_tags=extra_vc or None, cuesheet_block=cs_blk)
+    elif fmt == "wv" and rg_tags:
+        update_apev2_tags(out_path, rg_tags)
+
+    if progress_cb:
+        progress_cb(total, total, f"Extracted gapless album: {os.path.basename(out_path)}")
+    return [out_path]
 
 
 def extract_sacd_tracks(
@@ -691,10 +1048,40 @@ def extract_sacd_tracks(
     cover_path: Optional[str] = None,
     pcm_gain_db: float = 0.0,
     pcm_lpf_hz: Optional[int] = None,
+    limiter_mode: str = "off",
+    filename_template: str = DEFAULT_FILENAME_TEMPLATE,
+    write_replaygain: bool = False,
+    embed_cue: bool = False,
+    single_file_album: bool = False,
 ) -> List[str]:
-    """Extract multiple tracks with optional cover art embedding, CUE sheet generation, PCM gain/LPF, and cancellation."""
+    """
+    Extract multiple tracks with optional cover art embedding, dynamic naming templates,
+    CUE sheet generation, PCM gain/LPF/limiter, ReplayGain tagging, embedded FLAC CUE,
+    single-file gapless album output, and cancellation.
+    """
     os.makedirs(output_dir, exist_ok=True)
+    fmt = fmt.lower()
     resolved_cover = cover_path if (cover_path and os.path.isfile(cover_path)) else find_cover_art_near(disc.iso_path)
+
+    if single_file_album:
+        return _extract_single_file_album(
+            disc=disc,
+            area=area,
+            tracks=tracks,
+            output_dir=output_dir,
+            fmt=fmt,
+            pcm_rate=pcm_rate,
+            generate_cue=generate_cue,
+            progress_cb=progress_cb,
+            cancel_event=cancel_event,
+            resolved_cover=resolved_cover,
+            pcm_gain_db=pcm_gain_db,
+            pcm_lpf_hz=pcm_lpf_hz,
+            limiter_mode=limiter_mode,
+            write_replaygain=write_replaygain,
+            embed_cue=embed_cue,
+        )
+
     out_files: List[str] = []
     cue_entries = []
     total = len(tracks)
@@ -714,20 +1101,50 @@ def extract_sacd_tracks(
             cover_path=resolved_cover,
             pcm_gain_db=pcm_gain_db,
             pcm_lpf_hz=pcm_lpf_hz,
+            limiter_mode=limiter_mode,
+            filename_template=filename_template,
+            embed_cue=embed_cue,
         )
         out_files.append(out_p)
+        rel_cue_name = os.path.relpath(out_p, output_dir)
         cue_entries.append((
-            os.path.basename(out_p),
+            rel_cue_name,
             trk.index,
             trk.title,
             trk.performer or disc.album_artist,
             trk.isrc,
             trk.songwriter,
+            trk.pregap_sec,
         ))
+
+    if write_replaygain and fmt in ("flac", "wv") and out_files:
+        if progress_cb:
+            progress_cb(total, total, f"Computing ReplayGain tags for {len(out_files)} .{fmt} file(s)...")
+        if fmt == "wv":
+            stats = [scan_sacd_track_loudness(disc, area, trk, pcm_lpf_hz=30000) for trk in tracks]
+        else:
+            stats = [scan_audio_loudness(p) for p in out_files]
+        alb_gain, alb_peak = compute_album_replaygain(stats)
+        alb_g_str = format_rg_gain(alb_gain)
+        alb_p_str = format_rg_peak(alb_peak)
+        for p, li in zip(out_files, stats):
+            tags = {
+                "REPLAYGAIN_TRACK_GAIN": format_rg_gain(li.replaygain_db),
+                "REPLAYGAIN_TRACK_PEAK": format_rg_peak(li.peak_linear),
+                "REPLAYGAIN_ALBUM_GAIN": alb_g_str,
+                "REPLAYGAIN_ALBUM_PEAK": alb_p_str,
+            }
+            if fmt == "flac":
+                update_flac_metadata(p, extra_vorbis_tags=tags)
+            else:
+                update_apev2_tags(p, tags)
+
+    parent_dirs = {os.path.dirname(p) for p in out_files}
+    cue_dir = out_files[0] if False else (next(iter(parent_dirs)) if len(parent_dirs) == 1 else output_dir)
 
     if resolved_cover:
         ext_img = os.path.splitext(resolved_cover)[1].lower()
-        dst_cover = os.path.join(output_dir, f"Cover{ext_img}")
+        dst_cover = os.path.join(cue_dir, f"Cover{ext_img}")
         if os.path.abspath(resolved_cover) != os.path.abspath(dst_cover):
             try:
                 shutil.copy2(resolved_cover, dst_cover)
@@ -736,12 +1153,16 @@ def extract_sacd_tracks(
 
     if generate_cue and cue_entries:
         cue_name = f"{_safe_filename(disc.album_title)}.cue"
+        adjusted_entries = [
+            (os.path.relpath(out_p, cue_dir),) + entry[1:]
+            for out_p, entry in zip(out_files, cue_entries)
+        ]
         write_cue_sheet(
-            os.path.join(output_dir, cue_name),
+            os.path.join(cue_dir, cue_name),
             album_title=disc.album_title,
             album_artist=disc.album_artist,
             year=disc.year,
-            track_files=cue_entries,
+            track_files=adjusted_entries,
             genre=disc.genre,
         )
 
@@ -914,7 +1335,7 @@ def verify_sacd_iso(
                 if t_frames == 0:
                     t_errors.append("No audio frames reassembled for track.")
                 elif trk.duration_sec > 0:
-                    expected_frames = int(round(trk.duration_sec * 75.0))
+                    expected_frames = int(round((trk.duration_sec + trk.pregap_sec) * 75.0))
                     if abs(t_frames - expected_frames) > 15:
                         t_warnings.append(
                             f"Frame count {t_frames} differs from TOC duration (~{expected_frames} frames)."
@@ -978,7 +1399,11 @@ def _fmt_dur_hms(seconds: float) -> str:
     return f"{m:02d}:{s:02d}"
 
 
-def format_iso_info_report(disc: SacdDiscInfo, verify_report: Optional[SacdVerifyReport] = None) -> str:
+def format_iso_info_report(
+    disc: SacdDiscInfo,
+    verify_report: Optional[SacdVerifyReport] = None,
+    loudness_results: Optional[Dict[Tuple[int, int], LoudnessInfo]] = None,
+) -> str:
     """Generate a detailed archival info.txt report for an SACD ISO."""
     sz_mb = disc.file_size / (1024 * 1024) if disc.file_size else 0.0
     lines = [
@@ -1008,9 +1433,9 @@ def format_iso_info_report(disc: SacdDiscInfo, verify_report: Optional[SacdVerif
         ff_str = {0: "Flexible / DST (0)", 2: "DSD 3-in-14 (2)"}.get(area.frame_format, str(area.frame_format))
         lines += [
             "",
-            f"================================================================================",
+            "================================================================================",
             f"Area {a_idx}: {area.name} ({'MULCHTOC' if area.is_multichannel else 'TWOCHTOC'})",
-            f"================================================================================",
+            "================================================================================",
             f"Channels:            {area.channels} ch @ {area.sample_rate:,} Hz (DSD64)",
             f"Encoding:            {codec}",
             f"Frame Format:        {ff_str}",
@@ -1024,9 +1449,10 @@ def format_iso_info_report(disc: SacdDiscInfo, verify_report: Optional[SacdVerif
             "-----+----------+--------+------------+----------+--------------+------------------------------",
         ]
         for trk in area.tracks:
-            end_lsn = trk.start_lsn + trk.length_lsn - 1
             isrc_s = trk.isrc or "—"
             credits = [trk.title]
+            if trk.pregap_sec > 0:
+                credits.append(f"PreGap: {trk.pregap_sec:.2f}s")
             if trk.performer and trk.performer != disc.album_artist:
                 credits.append(f"Perf: {trk.performer}")
             if trk.composer:
@@ -1039,6 +1465,22 @@ def format_iso_info_report(disc: SacdDiscInfo, verify_report: Optional[SacdVerif
                 f"  {trk.index:02d} | {trk.start_time_str or '00:00:00':8s} | {_fmt_dur_hms(trk.duration_sec):6s} "
                 f"| {trk.start_lsn:10,d} | {trk.length_lsn:8,d} | {isrc_s:12s} | {'  |  '.join(credits)}"
             )
+
+        if loudness_results:
+            area_stats = [loudness_results[(a_idx - 1, t.index)] for t in area.tracks if (a_idx - 1, t.index) in loudness_results]
+            if area_stats:
+                alb_gain, alb_peak = compute_album_replaygain(area_stats)
+                lines += [
+                    "",
+                    f"--- Loudness / True-Peak / ReplayGain (Area {a_idx}, Album RG: {alb_gain:+.2f} dB, Max Peak: {alb_peak:.6f}) ---",
+                ]
+                for t in area.tracks:
+                    li = loudness_results.get((a_idx - 1, t.index))
+                    if li:
+                        lines.append(
+                            f"  {t.index:02d} {t.title[:32]:32s} | {li.integrated_lufs:6.2f} LUFS | "
+                            f"TP {li.true_peak_dbfs:+6.2f} dBTP | RG {li.replaygain_db:+6.2f} dB"
+                        )
 
     if verify_report is not None:
         status_txt = "PASSED (0 errors)" if verify_report.passed else f"FAILED ({len(verify_report.errors)} error(s))"
