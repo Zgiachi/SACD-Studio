@@ -1,0 +1,4 @@
+numpy>=1.26.0
+customtkinter>=5.2.0
+Pillow>=10.0.0
+windnd>=1.0.7; sys_platform == "win32"

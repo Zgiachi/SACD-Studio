@@ -1,0 +1,644 @@
+"""
+SACD Scarlet Book ISO Builder.
+Supports:
+- 2-Channel Stereo (TWOCHTOC, Area 1, Plain DSD64 3-in-14)
+- Multichannel 4.0 / 5.0 / 5.1 (MULCHTOC, Area 2, Uncompressed DSD64)
+- Dual-area SACD (both Stereo Area 1 and Multichannel Area 2 in one ISO)
+Generates a 2,048-byte/sector SACD ISO image from .dsf, .dff, or .wv tracks.
+"""
+
+import struct
+from typing import List, Optional, Tuple
+from dsd_reader import DsdTrack, load_dsd_track
+from dst_encoder import encode_track_to_dst
+
+SECTOR_SIZE = 2048
+DSD_FRAME_BYTES_PER_CH = 4704  # 2822400 / 8 / 75 = 4704 bytes/ch per 1/75s frame
+SECTOR_AUDIO_BYTES = 2016      # Fits cleanly in 2048 B with header & padding
+
+AREA_TOC_START_LSN = 544
+AREA_TOC_SECTORS = 8  # +0 TOC, +1 TRL1, +2 TRL2, +3..4 IGL, +5..7 SACDTTxt (matches Moondance.iso)
+
+DATA_TYPE_AUDIO = 2
+FRAME_FORMAT_FLEXIBLE = 0      # Used for multichannel uncompressed/flexible streams
+FRAME_FORMAT_DSD_3_IN_14 = 2   # Fixed 2-channel stereo plain DSD (3 frames in 14 sectors)
+
+# Scarlet Book Genre Table 1 (General)
+SCARLETBOOK_GENRES = {
+    "": 0,
+    "not specified": 0,
+    "adult contemporary": 2,
+    "alternative": 3,
+    "alternative rock": 3,
+    "children": 4,
+    "classical": 5,
+    "christian": 6,
+    "country": 7,
+    "dance": 8,
+    "easy listening": 9,
+    "folk": 11,
+    "gospel": 12,
+    "hip hop": 13,
+    "hip-hop": 13,
+    "jazz": 14,
+    "latin": 15,
+    "musical": 16,
+    "new age": 17,
+    "opera": 18,
+    "pop": 20,
+    "pop music": 20,
+    "rap": 21,
+    "reggae": 22,
+    "rock": 23,
+    "rock music": 23,
+    "r&b": 24,
+    "rhythm & blues": 24,
+    "sound effects": 25,
+    "spoken word": 26,
+    "blues": 28,
+    "electronic": 29,
+    "soundtrack": 16,
+}
+
+GENRE_CHOICES = [
+    "Not Specified",
+    "Rock Music",
+    "Pop Music",
+    "Jazz",
+    "Classical",
+    "Electronic",
+    "Blues",
+    "Folk",
+    "Country",
+    "Rhythm & Blues",
+    "Hip Hop",
+    "Alternative Rock",
+    "New Age",
+    "Opera",
+    "Reggae",
+    "Latin",
+    "Dance",
+    "Easy Listening",
+    "Gospel",
+    "Spoken Word",
+]
+
+
+class BuildCancelledError(Exception):
+    pass
+
+
+def _genre_index(name: str) -> int:
+    key = (name or "").strip().lower()
+    if key in SCARLETBOOK_GENRES:
+        return SCARLETBOOK_GENRES[key]
+    for k, idx in SCARLETBOOK_GENRES.items():
+        if k and k in key:
+            return idx
+    return 0
+
+
+def _frames_to_msf(frames: int) -> Tuple[int, int, int]:
+    f = frames % 75
+    total_sec = frames // 75
+    s = total_sec % 60
+    m = total_sec // 60
+    return m, s, f
+
+
+def _loudspeaker_byte(channels: int) -> int:
+    # Big-endian bitfield: loudspeaker_config (top 5 bits) | extra_settings (bottom 3 bits)
+    if channels == 2:
+        return 0 << 3
+    elif channels == 5:
+        return 3 << 3  # ITU-R BS.775 5-channel (L, R, C, Ls, Rs)
+    elif channels == 6:
+        return 4 << 3  # ITU-R BS.775 5.1-channel (L, R, C, LFE, Ls, Rs)
+    elif channels == 4:
+        return (3 << 3) | 1
+    raise ValueError(f"Unsupported channel count: {channels} (supported: 2, 4, 5, 6)")
+
+
+def _build_iso9660_pvd(volume_id: str, total_sectors: int) -> bytes:
+    pvd = bytearray(SECTOR_SIZE)
+    pvd[0] = 1
+    pvd[1:6] = b"CD001"
+    pvd[6] = 1
+    vol_bytes = volume_id.upper().encode("ascii", errors="replace")[:32].ljust(32, b" ")
+    pvd[40:72] = vol_bytes
+    struct.pack_into("<I", pvd, 80, total_sectors)
+    struct.pack_into(">I", pvd, 84, total_sectors)
+    struct.pack_into("<H", pvd, 120, 1)
+    struct.pack_into(">H", pvd, 122, 1)
+    struct.pack_into("<H", pvd, 124, 1)
+    struct.pack_into(">H", pvd, 126, 1)
+    struct.pack_into("<H", pvd, 128, SECTOR_SIZE)
+    struct.pack_into(">H", pvd, 130, SECTOR_SIZE)
+    return bytes(pvd)
+
+
+def _build_iso9660_terminator() -> bytes:
+    term = bytearray(SECTOR_SIZE)
+    term[0] = 255
+    term[1:6] = b"CD001"
+    term[6] = 1
+    return bytes(term)
+
+
+def _build_master_toc(
+    area1_toc1: int,
+    area1_toc2: int,
+    area1_size: int,
+    area2_toc1: int,
+    area2_toc2: int,
+    area2_size: int,
+    catalog: str,
+    year: int,
+    month: int,
+    day: int,
+    genre: str = "",
+) -> bytes:
+    mtoc = bytearray(SECTOR_SIZE)
+    mtoc[0:8] = b"SACDMTOC"
+    mtoc[8] = 1
+    mtoc[9] = 20
+    struct.pack_into(">HH", mtoc, 0x10, 1, 1)
+    cat_b = catalog.encode("ascii", errors="replace")[:16].ljust(16, b" ")
+    mtoc[0x18:0x28] = cat_b
+    g_idx = _genre_index(genre)
+    genre_bytes = bytes([1 if g_idx else 0, 0, 0, g_idx])
+    mtoc[0x28:0x2C] = genre_bytes
+    struct.pack_into(">IIII", mtoc, 0x40, area1_toc1, area1_toc2, area2_toc1, area2_toc2)
+    struct.pack_into(">HH", mtoc, 0x54, area1_size, area2_size)
+    mtoc[0x58:0x68] = cat_b
+    mtoc[0x68:0x6C] = genre_bytes
+    struct.pack_into(">HBB", mtoc, 0x78, year, month, day)
+    mtoc[0x80] = 1
+    mtoc[0x88:0x8B] = b"en\x07"  # UTF-8 (charset 7)
+    return bytes(mtoc)
+
+
+def _build_master_text(album_title: str, album_artist: str, publisher: str = "", copyright_str: str = "") -> bytes:
+    buf = bytearray(SECTOR_SIZE)
+    buf[0:8] = b"SACDText"
+    entries = [
+        (0x10, album_title),
+        (0x12, album_artist),
+        (0x14, publisher),
+        (0x16, copyright_str),
+        (0x20, album_title),
+        (0x22, album_artist),
+        (0x24, publisher),
+        (0x26, copyright_str),
+    ]
+    cursor = 0x40
+    for ptr_off, text in entries:
+        if text:
+            struct.pack_into(">H", buf, ptr_off, cursor)
+            encoded = text.encode("utf-8", errors="replace") + b"\x00"
+            if cursor + len(encoded) <= SECTOR_SIZE:
+                buf[cursor : cursor + len(encoded)] = encoded
+                cursor += len(encoded)
+    return bytes(buf)
+
+
+def _make_audio_sector(
+    packets: List[Tuple[bool, bytes]],
+    frame_timecodes: List[Tuple[int, int, int]],
+    dst_encoded: bool = False,
+    frame_extra_bytes: Optional[List[int]] = None,
+) -> bytes:
+    """Build a 2048-byte SACD audio sector (plain DSD or DST-compressed)."""
+    sector = bytearray(SECTOR_SIZE)
+    p_cnt = len(packets)
+    f_cnt = len(frame_timecodes)
+    sector[0] = ((p_cnt & 0x7) << 5) | ((f_cnt & 0x7) << 2) | (1 if dst_encoded else 0)
+    pos = 1
+
+    for frame_start, payload in packets:
+        plen = len(payload)
+        word = ((1 if frame_start else 0) << 15) | (DATA_TYPE_AUDIO << 11) | (plen & 0x7FF)
+        struct.pack_into(">H", sector, pos, word)
+        pos += 2
+
+    for idx, (m, s, f) in enumerate(frame_timecodes):
+        sector[pos] = m
+        sector[pos + 1] = s
+        sector[pos + 2] = f
+        pos += 3
+        if dst_encoded:
+            sector[pos] = frame_extra_bytes[idx] if frame_extra_bytes else 0
+            pos += 1
+
+    for _, payload in packets:
+        sector[pos : pos + len(payload)] = payload
+        pos += len(payload)
+
+    return bytes(sector)
+
+
+def _dst_frame_extra_byte(sector_count: int, channels: int) -> int:
+    # Big-endian bitfield: channel_bit_1(1b) | sector_count(5b) | channel_bit_2(1b, 6ch) | channel_bit_3(1b, 5ch)
+    sc = max(1, min(31, sector_count))
+    ch2 = 1 if channels == 6 else 0
+    ch3 = 1 if channels == 5 else 0
+    return (sc << 2) | (ch2 << 1) | ch3
+
+
+def _pack_track_dst(track: DsdTrack, start_frame_idx: int) -> Tuple[bytes, int]:
+    """Encode a DsdTrack with DST (cladst) and pack variable-length DST frames into 2048-byte sectors."""
+    dst_frames = encode_track_to_dst(track)
+    frame_count = len(dst_frames)
+    channels = track.channels
+
+    # Each sector descriptor: {"packets": [(fstart, bytes)], "frames": [(m,s,f)], "frame_indices": [fi]}
+    sectors = []
+    frame_start_sec = [0] * frame_count
+    frame_end_sec = [0] * frame_count
+
+    cur_packets: List[Tuple[bool, bytes]] = []
+    cur_frames: List[Tuple[int, int, int]] = []
+    cur_fidx: List[int] = []
+    cur_data_len = 0
+
+    def header_len(p_n: int, f_n: int) -> int:
+        return 1 + p_n * 2 + f_n * 4
+
+    def flush_sector():
+        nonlocal cur_packets, cur_frames, cur_fidx, cur_data_len
+        if cur_packets:
+            sectors.append((cur_packets, cur_frames, cur_fidx))
+            cur_packets = []
+            cur_frames = []
+            cur_fidx = []
+            cur_data_len = 0
+
+    for fi, fdata in enumerate(dst_frames):
+        tc = _frames_to_msf(start_frame_idx + fi)
+        off = 0
+        first = True
+        while off < len(fdata):
+            next_p = len(cur_packets) + 1
+            next_f = len(cur_frames) + (1 if first else 0)
+            avail = SECTOR_SIZE - header_len(next_p, next_f) - cur_data_len
+            if next_p > 7 or next_f > 7 or avail < 16:
+                flush_sector()
+                continue
+
+            take = min(avail, len(fdata) - off, 2047)
+            chunk = fdata[off : off + take]
+            sec_idx = len(sectors)
+            if first:
+                frame_start_sec[fi] = sec_idx
+                cur_frames.append(tc)
+                cur_fidx.append(fi)
+            cur_packets.append((first, chunk))
+            cur_data_len += take
+            off += take
+            first = False
+            frame_end_sec[fi] = sec_idx
+
+            if off < len(fdata):
+                flush_sector()
+
+    flush_sector()
+
+    out = bytearray()
+    for pkts, tcs, fidxs in sectors:
+        extras = [_dst_frame_extra_byte(frame_end_sec[fi] - frame_start_sec[fi] + 1, channels) for fi in fidxs]
+        out.extend(_make_audio_sector(pkts, tcs, dst_encoded=True, frame_extra_bytes=extras))
+
+    return bytes(out), frame_count
+
+
+def _interleave_frame(track: DsdTrack, frame_idx: int) -> bytes:
+    ch = track.channels
+    s = frame_idx * DSD_FRAME_BYTES_PER_CH
+    e = s + DSD_FRAME_BYTES_PER_CH
+    interleaved = bytearray(DSD_FRAME_BYTES_PER_CH * ch)
+    for c in range(ch):
+        chunk = track.channel_data[c][s:e].ljust(DSD_FRAME_BYTES_PER_CH, b"\x69")
+        interleaved[c::ch] = chunk
+    return bytes(interleaved)
+
+
+def _pack_track_stereo_3_in_14(track: DsdTrack, start_frame_idx: int) -> Tuple[bytes, int]:
+    """Pack a 2-channel stereo DsdTrack into 3-in-14 sectors."""
+    min_len = min(len(c) for c in track.channel_data)
+    raw_frames = (min_len + DSD_FRAME_BYTES_PER_CH - 1) // DSD_FRAME_BYTES_PER_CH
+    frame_count = ((raw_frames + 2) // 3) * 3
+
+    frames = [_interleave_frame(track, fr) for fr in range(frame_count)]
+    out = bytearray()
+    for g in range(0, frame_count, 3):
+        f0, f1, f2 = frames[g], frames[g + 1], frames[g + 2]
+        tc0 = _frames_to_msf(start_frame_idx + g)
+        tc1 = _frames_to_msf(start_frame_idx + g + 1)
+        tc2 = _frames_to_msf(start_frame_idx + g + 2)
+
+        out.extend(_make_audio_sector([(True, f0[0:2016])], [tc0]))
+        out.extend(_make_audio_sector([(False, f0[2016:4032])], []))
+        out.extend(_make_audio_sector([(False, f0[4032:6048])], []))
+        out.extend(_make_audio_sector([(False, f0[6048:8064])], []))
+        out.extend(_make_audio_sector([(False, f0[8064:9408]), (True, f1[0:672])], [tc1]))
+        out.extend(_make_audio_sector([(False, f1[672:2688])], []))
+        out.extend(_make_audio_sector([(False, f1[2688:4704])], []))
+        out.extend(_make_audio_sector([(False, f1[4704:6720])], []))
+        out.extend(_make_audio_sector([(False, f1[6720:8736])], []))
+        out.extend(_make_audio_sector([(False, f1[8736:9408]), (True, f2[0:1344])], [tc2]))
+        out.extend(_make_audio_sector([(False, f2[1344:3360])], []))
+        out.extend(_make_audio_sector([(False, f2[3360:5376])], []))
+        out.extend(_make_audio_sector([(False, f2[5376:7392])], []))
+        out.extend(_make_audio_sector([(False, f2[7392:9408])], []))
+
+    return bytes(out), frame_count
+
+
+def _pack_track_multichannel(track: DsdTrack, start_frame_idx: int) -> Tuple[bytes, int]:
+    """Pack a multichannel (4/5/6ch) DsdTrack into uncompressed DSD64 audio sectors."""
+    min_len = min(len(c) for c in track.channel_data)
+    frame_count = (min_len + DSD_FRAME_BYTES_PER_CH - 1) // DSD_FRAME_BYTES_PER_CH
+    frame_bytes = DSD_FRAME_BYTES_PER_CH * track.channels
+
+    out = bytearray()
+    for fr in range(frame_count):
+        data = _interleave_frame(track, fr)
+        tc = _frames_to_msf(start_frame_idx + fr)
+        off = 0
+        first = True
+        while off < frame_bytes:
+            chunk = data[off : off + SECTOR_AUDIO_BYTES]
+            out.extend(_make_audio_sector([(first, chunk)], [tc] if first else []))
+            off += len(chunk)
+            first = False
+
+    return bytes(out), frame_count
+
+
+def _build_area_toc(
+    is_multichannel: bool,
+    channels: int,
+    audio_start_lsn: int,
+    tracks: List[DsdTrack],
+    track_lsns: List[int],
+    track_sector_lens: List[int],
+    track_frames: List[int],
+    album_artist: str,
+    use_dst: bool = False,
+) -> bytes:
+    # Reserve enough sectors for SACDTTxt if there are many tracks
+    ttxt_entries = bytearray()
+    offsets = []
+    cursor = 0x1000
+    for trk in tracks:
+        offsets.append(cursor)
+        items = [(0x01, trk.title)]
+        performer = trk.artist or album_artist
+        if performer:
+            items.append((0x02, performer))
+        if trk.composer:
+            items.append((0x04, trk.composer))
+        entry = bytearray([len(items), 0, 0, 0])
+        for itype, text in items:
+            text_b = text.encode("utf-8", errors="replace")
+            entry.extend(bytes([itype, 0x20]) + text_b + b"\x00")
+            while len(entry) % 4:
+                entry.append(0)
+        ttxt_entries.extend(entry)
+        cursor += len(entry)
+
+    ttxt_str_sectors = max(1, (len(ttxt_entries) + SECTOR_SIZE - 1) // SECTOR_SIZE)
+    toc_sectors = max(AREA_TOC_SECTORS, 5 + 2 + ttxt_str_sectors)
+    toc = bytearray(toc_sectors * SECTOR_SIZE)
+
+    # Sector +0: TWOCHTOC or MULCHTOC
+    toc[0x00:0x08] = b"MULCHTOC" if is_multichannel else b"TWOCHTOC"
+    toc[0x08] = 1
+    toc[0x09] = 20
+    struct.pack_into(">H", toc, 0x0A, toc_sectors)
+    struct.pack_into(">I", toc, 0x10, 352800 * channels)
+    toc[0x14] = 4  # 2.8224 MHz (DSD64)
+    toc[0x15] = FRAME_FORMAT_FLEXIBLE if (is_multichannel or use_dst) else FRAME_FORMAT_DSD_3_IN_14
+    toc[0x20] = channels
+    toc[0x21] = _loudspeaker_byte(channels)
+    toc[0x22] = channels
+
+    total_frames = sum(track_frames)
+    tm, ts, tf = _frames_to_msf(total_frames)
+    toc[0x40], toc[0x41], toc[0x42] = tm, ts, tf
+    toc[0x44] = 0
+    toc[0x45] = len(tracks)
+
+    audio_end_lsn = track_lsns[-1] + track_sector_lens[-1] - 1
+    struct.pack_into(">II", toc, 0x48, audio_start_lsn, audio_end_lsn)
+    toc[0x50] = 1
+    toc[0x58:0x5B] = b"en\x07"  # UTF-8 (charset 7)
+    struct.pack_into(">HHH", toc, 0x80, 5, 0, 0)
+
+    # Sector +1: SACDTRL1
+    trl1 = 1 * SECTOR_SIZE
+    toc[trl1 : trl1 + 8] = b"SACDTRL1"
+    for i, (lsn, slen) in enumerate(zip(track_lsns, track_sector_lens)):
+        struct.pack_into(">I", toc, trl1 + 0x008 + i * 4, lsn)
+        struct.pack_into(">I", toc, trl1 + 0x404 + i * 4, slen)
+
+    # Sector +2: SACDTRL2
+    trl2 = 2 * SECTOR_SIZE
+    toc[trl2 : trl2 + 8] = b"SACDTRL2"
+    cur_frame = 0
+    for i, fcnt in enumerate(track_frames):
+        sm, ss, sf = _frames_to_msf(cur_frame)
+        dm, ds, df = _frames_to_msf(fcnt)
+        toc[trl2 + 0x008 + i * 4 : trl2 + 0x00C + i * 4] = bytes([sm, ss, sf, 0])
+        toc[trl2 + 0x404 + i * 4 : trl2 + 0x408 + i * 4] = bytes([dm, ds, df, 0])
+        cur_frame += fcnt
+
+    # Sector +3..+4: SACD_IGL
+    igl = 3 * SECTOR_SIZE
+    toc[igl : igl + 8] = b"SACD_IGL"
+
+    # Sector +5..: SACDTTxt
+    ttxt = 5 * SECTOR_SIZE
+    toc[ttxt : ttxt + 8] = b"SACDTTxt"
+    for i, off in enumerate(offsets):
+        struct.pack_into(">H", toc, ttxt + 8 + i * 2, off)
+    toc[ttxt + 0x1000 : ttxt + 0x1000 + len(ttxt_entries)] = ttxt_entries
+
+    return bytes(toc)
+
+
+def _prepare_area(
+    tracks: List[DsdTrack],
+    is_multichannel: bool,
+    toc1_lsn: int,
+    album_artist: str,
+    step_offset: int,
+    total_steps: int,
+    progress_cb=None,
+    use_dst: bool = False,
+    cancel_event=None,
+):
+    channels = tracks[0].channels
+    for t in tracks:
+        if t.channels != channels:
+            raise ValueError(
+                f"All tracks in an area must have the same channel count "
+                f"(expected {channels}ch, got {t.channels}ch in '{t.title}')."
+            )
+
+    dummy_toc = _build_area_toc(
+        is_multichannel, channels, toc1_lsn + AREA_TOC_SECTORS, tracks, [0] * len(tracks), [1] * len(tracks), [1] * len(tracks), album_artist, use_dst=use_dst
+    )
+    toc_sectors = len(dummy_toc) // SECTOR_SIZE
+    audio_start_lsn = toc1_lsn + toc_sectors
+
+    packed_tracks = []
+    track_lsns = []
+    track_sector_lens = []
+    track_frames = []
+
+    cur_lsn = audio_start_lsn
+    cur_frame = 0
+    area_label = f"{channels}ch" if is_multichannel else "Stereo"
+    mode_label = "DST-encoding" if use_dst else "Packing"
+    for idx, trk in enumerate(tracks):
+        if cancel_event is not None and cancel_event.is_set():
+            raise BuildCancelledError("Build cancelled by user.")
+        if progress_cb:
+            progress_cb(step_offset + idx, total_steps, f"{mode_label} {area_label} track {idx + 1}/{len(tracks)}: {trk.title}")
+        active_trk = trk
+        if not trk.channel_data:
+            if not trk.source_path:
+                raise ValueError(f"Track '{trk.title}' has no audio data or source_path.")
+            active_trk = load_dsd_track(trk.source_path, start_sec=trk.start_sec, end_sec=trk.end_sec)
+            active_trk.title = trk.title
+            active_trk.artist = trk.artist
+            active_trk.composer = trk.composer
+        if cancel_event is not None and cancel_event.is_set():
+            raise BuildCancelledError("Build cancelled by user.")
+        if use_dst:
+            data, fcnt = _pack_track_dst(active_trk, cur_frame)
+        elif is_multichannel:
+            data, fcnt = _pack_track_multichannel(active_trk, cur_frame)
+        else:
+            data, fcnt = _pack_track_stereo_3_in_14(active_trk, cur_frame)
+        slen = len(data) // SECTOR_SIZE
+        packed_tracks.append(data)
+        track_lsns.append(cur_lsn)
+        track_sector_lens.append(slen)
+        track_frames.append(fcnt)
+        cur_lsn += slen
+        cur_frame += fcnt
+
+    toc2_lsn = cur_lsn
+    area_toc = _build_area_toc(
+        is_multichannel, channels, audio_start_lsn, tracks, track_lsns, track_sector_lens, track_frames, album_artist, use_dst=use_dst
+    )
+    next_lsn = toc2_lsn + toc_sectors
+    return {
+        "toc1_lsn": toc1_lsn,
+        "toc2_lsn": toc2_lsn,
+        "toc_sectors": toc_sectors,
+        "area_toc": area_toc,
+        "packed_tracks": packed_tracks,
+        "next_lsn": next_lsn,
+    }
+
+
+def build_sacd_iso(
+    tracks: Optional[List[DsdTrack]] = None,
+    output_iso_path: str = "",
+    album_title: str = "SACD Album",
+    album_artist: str = "Unknown Artist",
+    catalog: str = "SACD-0001",
+    year: int = 2026,
+    month: int = 1,
+    day: int = 1,
+    progress_cb=None,
+    mch_tracks: Optional[List[DsdTrack]] = None,
+    use_dst: bool = False,
+    genre: str = "",
+    publisher: str = "",
+    copyright_str: str = "",
+    cancel_event=None,
+):
+    """
+    Build an SACD ISO from stereo tracks (`tracks`), multichannel tracks (`mch_tracks`), or both.
+    If `use_dst=True`, compresses audio frames with DST (Direct Stream Transfer) via cladst.
+    """
+    stereo_list: List[DsdTrack] = []
+    mch_list: List[DsdTrack] = list(mch_tracks) if mch_tracks else []
+
+    if tracks:
+        if all(t.channels == 2 for t in tracks):
+            stereo_list = list(tracks)
+        elif all(t.channels > 2 for t in tracks) and not mch_list:
+            mch_list = list(tracks)
+        else:
+            raise ValueError("Cannot mix stereo (2ch) and multichannel tracks in the same area list.")
+
+    if not stereo_list and not mch_list:
+        raise ValueError("At least one stereo or multichannel DSD track is required.")
+
+    total_steps = len(stereo_list) + len(mch_list) + 1
+    cur_lsn = AREA_TOC_START_LSN
+    area1 = None
+    area2 = None
+
+    if stereo_list:
+        area1 = _prepare_area(stereo_list, False, cur_lsn, album_artist, 0, total_steps, progress_cb, use_dst=use_dst, cancel_event=cancel_event)
+        cur_lsn = area1["next_lsn"]
+
+    if mch_list:
+        area2 = _prepare_area(mch_list, True, cur_lsn, album_artist, len(stereo_list), total_steps, progress_cb, use_dst=use_dst, cancel_event=cancel_event)
+        cur_lsn = area2["next_lsn"]
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise BuildCancelledError("Build cancelled by user.")
+
+    total_sectors = cur_lsn
+    if progress_cb:
+        progress_cb(total_steps - 1, total_steps, "Writing SACD ISO image...")
+
+    pvd = _build_iso9660_pvd(album_title, total_sectors)
+    term = _build_iso9660_terminator()
+    mtoc = _build_master_toc(
+        area1["toc1_lsn"] if area1 else 0,
+        area1["toc2_lsn"] if area1 else 0,
+        area1["toc_sectors"] if area1 else 0,
+        area2["toc1_lsn"] if area2 else 0,
+        area2["toc2_lsn"] if area2 else 0,
+        area2["toc_sectors"] if area2 else 0,
+        catalog,
+        year,
+        month,
+        day,
+        genre=genre,
+    )
+    mtext = _build_master_text(album_title, album_artist, publisher=publisher, copyright_str=copyright_str)
+    empty_mtext = b"SACDText" + b"\x00" * (SECTOR_SIZE - 8)
+    man_sec = b"SACD_Man" + b"\x00" * (SECTOR_SIZE - 8)
+
+    with open(output_iso_path, "wb") as out:
+        out.write(b"\x00" * (16 * SECTOR_SIZE))
+        out.write(pvd)
+        out.write(term)
+        out.write(b"\x00" * ((510 - 18) * SECTOR_SIZE))
+        for _ in range(3):
+            out.write(mtoc)
+            out.write(mtext)
+            for _ in range(7):
+                out.write(empty_mtext)
+            out.write(man_sec)
+        out.write(b"\x00" * (4 * SECTOR_SIZE))
+
+        for area in (area1, area2):
+            if not area:
+                continue
+            out.write(area["area_toc"])
+            for data in area["packed_tracks"]:
+                out.write(data)
+            out.write(area["area_toc"])
+
+    if progress_cb:
+        progress_cb(total_steps, total_steps, "Done.")
