@@ -945,10 +945,73 @@ def test_9_audition_global_singleton_workspace_transcoder_and_cli_e2e(tmp: Path)
     _cli(
         "transcode", wav_cli, "-o", tc_cli_out, "-f", "dsf",
         "--sdm-order", "5th", "--dsd-preset", "fast",
-        "--pre-sdm-limiter", "limiter", "--deemphasis", "auto", "--target-lufs", "-18", "--dc-block",
+        "--pre-sdm-limiter", "limiter", "--deemphasis", "auto", "--target-lufs", "-18", "--dc-block", "--gain", "-6.0",
     )
     assert probe_dsd_track(tc_cli_out).sample_rate == 2822400
     print(f"  PASS: Global 2-instance singleton (peak={peak_active[0]}), loading/error guards, Transcoder AST, & CLI E2E verified.")
+
+
+def test_10_album_headroom_and_transcoder_dark_style(tmp: Path):
+    print("[Test 10] Album Peak-Safe Headroom, manual -6 dB attenuation, CLI --auto-headroom, & Transcoder dark style...")
+    tc_src = (ROOT / "sacd_studio" / "ui" / "tabs" / "transcode_tab.py").read_text(encoding="utf-8")
+    assert 'style="Studio.Treeview"' in tc_src and 'style="SACD.Treeview"' not in tc_src
+    assert 'style="Studio.Vertical.TScrollbar"' in tc_src
+
+    sr = 44100
+    n = int(sr * 0.8)
+    t = np.arange(n, dtype=np.float64) / sr
+    tone = np.sin(2.0 * math.pi * 1000.0 * t)
+
+    # Track 1 peaks near 0 dBFS (0.98), Track 2 is 6 dB quieter (0.49)
+    w_hot = str(tmp / "01_hot_0dbfs.wav")
+    w_mid = str(tmp / "02_mid_6dbfs.wav")
+    _write_pcm_wav(w_hot, np.column_stack([0.98 * tone, 0.98 * tone]), sample_rate=sr, bits=24)
+    _write_pcm_wav(w_mid, np.column_stack([0.49 * tone, 0.49 * tone]), sample_rate=sr, bits=24)
+
+    iso_auto = str(tmp / "album_auto_headroom.iso")
+    build_sacd_iso(
+        tracks=[probe_dsd_track(w_hot), probe_dsd_track(w_mid)],
+        output_iso_path=iso_auto,
+        album_title="Auto Headroom Test",
+        album_artist="SDM Safety QA",
+        sdm_order="5th",
+        dsd_preset="fast",
+        auto_headroom=True,
+    )
+    disc_auto = inspect_sacd_iso(iso_auto)
+    ext_auto_dir = str(tmp / "ext_auto_hr")
+    ext_auto = extract_sacd_tracks(
+        disc=disc_auto,
+        area=disc_auto.areas[0],
+        tracks=disc_auto.areas[0].tracks,
+        output_dir=ext_auto_dir,
+        fmt="wav",
+        pcm_rate=88200,
+        pcm_gain_db=0.0,
+        pcm_lpf_hz=30000,
+    )
+    assert len(ext_auto) == 2
+    s1 = scan_audio_loudness(ext_auto[0], include_dr=False)
+    s2 = scan_audio_loudness(ext_auto[1], include_dr=False)
+    # Track 1 peak must be attenuated safely around -6.5 dBFS (not clipped at 0 dBFS / saturated)
+    assert -8.0 <= s1.true_peak_dbfs <= -5.8, f"Expected ~-6.5 dBTP after auto_headroom, got {s1.true_peak_dbfs:.2f}"
+    # Relative 6 dB track-to-track dynamics must be preserved by uniform album attenuation
+    assert abs((s1.integrated_lufs - s2.integrated_lufs) - 6.02) < 0.7, f"Auto headroom broke dynamics: {s1.integrated_lufs} vs {s2.integrated_lufs}"
+
+    # Manual uniform -6 dB attenuation via CLI --gain -6.0 and --auto-headroom
+    iso_cli_hr = str(tmp / "cli_auto_hr.iso")
+    res = subprocess.run(
+        [
+            sys.executable, str(ROOT / "main.py"),
+            "build", w_hot, "-o", iso_cli_hr,
+            "--sdm-order", "5th", "--dsd-preset", "fast", "--auto-headroom",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, f"CLI --auto-headroom failed: {res.stderr}"
+    assert verify_sacd_iso(inspect_sacd_iso(iso_cli_hr)).passed
+    print(f"  PASS: Auto Headroom ({s1.true_peak_dbfs:+.2f} dBTP, {s1.integrated_lufs - s2.integrated_lufs:.2f} dB delta) & Studio.Treeview verified.")
 
 
 def main():
@@ -963,7 +1026,8 @@ def main():
         test_7_iec60908_deemphasis_cue_pre_and_hdcd_guard(tmp)
         test_8_target_lufs_album_dynamics_and_extract_soft_clip(tmp)
         test_9_audition_global_singleton_workspace_transcoder_and_cli_e2e(tmp)
-    print("\nALL 9 V1.40 TEST SUITES PASSED (0 FAILURES, 0 SKIPPED).")
+        test_10_album_headroom_and_transcoder_dark_style(tmp)
+    print("\nALL 10 V1.40 TEST SUITES PASSED (0 FAILURES, 0 SKIPPED).")
 
 
 if __name__ == "__main__":

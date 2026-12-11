@@ -116,6 +116,7 @@ class SacdBuilderApp(
         self.var_lufs_mode = tk.StringVar(value="Album LUFS")
         self.var_hdcd_mode = tk.StringVar(value="Off")
         self.var_deemph_mode = tk.StringVar(value="Off")
+        self.var_album_gain = tk.StringVar(value="Auto (Peak-Safe)")
         self.var_status = tk.StringVar(value="Ready — Drop files/folders/.cue/.sacdproj here, or click + Add Files.")
         self.var_summary = tk.StringVar(value="No areas  •  0 track(s)  •  00:00")
 
@@ -205,7 +206,7 @@ class SacdBuilderApp(
         self.var_tc_dc_block = tk.BooleanVar(value=False)
         self.var_tc_phase_invert = tk.BooleanVar(value=False)
         self.var_tc_ch_map = tk.StringVar(value="Default Layout")
-        self.var_tc_gain = tk.StringVar(value="+0 dB")
+        self.var_tc_gain = tk.StringVar(value="0 dB")
         self.var_tc_count = tk.StringVar(value="0 file(s) queued")
         self.var_tc_status = tk.StringVar(value="Ready — Drop DSD128+ or hi-res PCM files here, or click + Add Files.")
 

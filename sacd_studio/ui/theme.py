@@ -86,6 +86,17 @@ TARGET_LUFS_GUI_MAP = {
     "-14 LUFS": -14.0,
 }
 LUFS_MODE_GUI_MAP = {"Album LUFS": "album", "Track LUFS": "track"}
+ALBUM_GAIN_GUI_MAP = {
+    "Auto (Peak-Safe)": "auto",
+    "0 dB (Unity)": 0.0,
+    "-1 dB": -1.0,
+    "-2 dB": -2.0,
+    "-3 dB": -3.0,
+    "-4 dB": -4.0,
+    "-6 dB (SACD Ref)": -6.0,
+    "-9 dB": -9.0,
+    "-12 dB": -12.0,
+}
 DOWNMIX_GUI_MAP = {"Off (Native Ch)": "off", "ITU BS.775 -> 2.0": "bs775"}
 CH_MAP_GUI_MAP = {"Default Layout": "default", "Swap L/R": "swap_lr", "ITU -> SMPTE (5.1)": "itu_to_smpte"}
 SDM_ORDER_GUI_MAP = {

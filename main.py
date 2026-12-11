@@ -283,6 +283,7 @@ def _run_transcode(argv):
     parser.add_argument("--hdcd", choices=["off", "auto", "force"], default="off", help="HDCD 16-bit decode mode")
     parser.add_argument("--deemphasis", choices=["off", "auto", "force"], default="off", help="IEC 60908 50/15us de-emphasis mode")
     parser.add_argument("--target-lufs", type=float, default=None, help="Target integrated LUFS normalization (e.g. -18.0)")
+    parser.add_argument("--gain", type=float, default=0.0, help="Linear gain/attenuation in dB (e.g. -6.0 to avoid SDM saturation)")
     parser.add_argument("--workers", type=int, default=0, help="Parallel worker count (0 = Auto Multi-Core)")
     args = parser.parse_args(argv)
 
@@ -306,6 +307,7 @@ def _run_transcode(argv):
         pre_sdm_limiter=args.pre_sdm_limiter,
         hdcd_mode=args.hdcd,
         deemphasis_mode=args.deemphasis,
+        gain_db=args.gain,
         target_lufs=args.target_lufs,
     )
     sz_mb = os.path.getsize(out_path) / (1024 * 1024)
@@ -480,6 +482,8 @@ def _run_build(argv):
     parser.add_argument("--deemphasis", choices=["off", "auto", "force"], default="off", help="IEC 60908 50/15us de-emphasis mode")
     parser.add_argument("--target-lufs", type=float, default=None, help="Target integrated LUFS normalization (e.g. -18.0)")
     parser.add_argument("--lufs-mode", choices=["album", "track"], default="album", help="LUFS normalization scope (album preserves dynamics)")
+    parser.add_argument("--gain", type=float, default=0.0, help="Uniform album gain/attenuation in dB (e.g. -6.0 to avoid SDM saturation)")
+    parser.add_argument("--auto-headroom", action="store_true", help="Automatically attenuate entire album uniformly so loudest PCM peak stays <= -6.5 dBFS")
     parser.add_argument("--no-gapless", dest="gapless", action="store_false", default=True, help="Disable gapless frame/SDM continuity")
     parser.add_argument("--crossfade", type=float, default=0.0, help="Equal-power PCM crossfade duration in seconds")
     parser.add_argument("--workers", type=int, default=0, help="Parallel worker count (0 = Auto Multi-Core)")
@@ -540,6 +544,8 @@ def _run_build(argv):
         deemphasis_mode=args.deemphasis,
         target_lufs=args.target_lufs,
         lufs_mode=args.lufs_mode,
+        gain_db=args.gain,
+        auto_headroom=args.auto_headroom,
     )
     print("Done.")
 

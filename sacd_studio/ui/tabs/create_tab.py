@@ -36,6 +36,7 @@ from sacd_studio.ui.dialogs import (
 from sacd_studio.ui.theme import (
     ACCENT,
     ACCENT_HOVER,
+    ALBUM_GAIN_GUI_MAP,
     BADGE_FG,
     BG_CARD,
     BG_INPUT,
@@ -312,8 +313,21 @@ class CreateTabMixin:
             fg_color=BG_INPUT, border_color=BORDER, text_color=TEXT_MAIN,
         ).pack(side="left")
 
+        self.create_headroom_row = ctk.CTkFrame(out_card, fg_color="transparent")
+        self.create_headroom_row.grid(row=4, column=0, sticky="ew", padx=16, pady=(2, 4))
+        ctk.CTkLabel(
+            self.create_headroom_row, text="Album Gain:", font=ctk.CTkFont(family="Segoe UI", size=12), text_color=TEXT_MUTED,
+        ).pack(side="left", padx=(0, 6))
+        ctk.CTkOptionMenu(
+            self.create_headroom_row, values=list(ALBUM_GAIN_GUI_MAP.keys()), variable=self.var_album_gain,
+            width=154, height=26, corner_radius=6, fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
+        ).pack(side="left", padx=(0, 8))
+        ctk.CTkLabel(
+            self.create_headroom_row, text="(prevents DSD saturation)", font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_DIM,
+        ).pack(side="left")
+
         self.create_dsp_row1 = ctk.CTkFrame(out_card, fg_color="transparent")
-        self.create_dsp_row1.grid(row=4, column=0, sticky="ew", padx=16, pady=(2, 3))
+        self.create_dsp_row1.grid(row=5, column=0, sticky="ew", padx=16, pady=(2, 3))
         ctk.CTkOptionMenu(
             self.create_dsp_row1, values=list(SDM_ORDER_GUI_MAP.keys()), variable=self.var_sdm_order,
             command=self._on_sdm_order_change,
@@ -329,7 +343,7 @@ class CreateTabMixin:
         ).pack(side="left", padx=(0, 6))
 
         self.create_dsp_row2 = ctk.CTkFrame(out_card, fg_color="transparent")
-        self.create_dsp_row2.grid(row=5, column=0, sticky="ew", padx=16, pady=(1, 6))
+        self.create_dsp_row2.grid(row=6, column=0, sticky="ew", padx=16, pady=(1, 6))
         ctk.CTkCheckBox(
             self.create_dsp_row2, text="Auto BS.775 2.0", variable=self.var_auto_downmix, width=116,
             font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_MUTED, fg_color=ACCENT, hover_color=ACCENT_HOVER,
@@ -348,7 +362,7 @@ class CreateTabMixin:
         ).pack(side="left")
 
         self.create_dsp_row3 = ctk.CTkFrame(out_card, fg_color="transparent")
-        self.create_dsp_row3.grid(row=6, column=0, sticky="ew", padx=16, pady=(1, 6))
+        self.create_dsp_row3.grid(row=7, column=0, sticky="ew", padx=16, pady=(1, 6))
 
         sub3a = ctk.CTkFrame(self.create_dsp_row3, fg_color="transparent")
         sub3a.pack(fill="x", pady=(0, 3))
@@ -389,7 +403,7 @@ class CreateTabMixin:
         ).pack(side="left")
 
         build_row = ctk.CTkFrame(out_card, fg_color="transparent")
-        build_row.grid(row=7, column=0, sticky="ew", padx=16, pady=(2, 4))
+        build_row.grid(row=8, column=0, sticky="ew", padx=16, pady=(2, 4))
         build_row.columnconfigure(0, weight=1)
 
         self.progress = ctk.CTkProgressBar(build_row, height=10, corner_radius=5, fg_color=BG_INPUT, progress_color=ACCENT)
@@ -420,7 +434,7 @@ class CreateTabMixin:
         ctk.CTkLabel(
             out_card, textvariable=self.var_status, font=ctk.CTkFont(family="Segoe UI", size=11),
             text_color=TEXT_MUTED, anchor="w",
-        ).grid(row=8, column=0, sticky="ew", padx=16, pady=(0, 10))
+        ).grid(row=9, column=0, sticky="ew", padx=16, pady=(0, 10))
 
         return page
 
@@ -512,6 +526,7 @@ class CreateTabMixin:
             "lufs_mode": self.var_lufs_mode.get(),
             "hdcd_mode": self.var_hdcd_mode.get(),
             "deemph_mode": self.var_deemph_mode.get(),
+            "album_gain": self.var_album_gain.get(),
             "gapless": self.var_gapless.get(),
             "crossfade": self.var_crossfade.get(),
             "stereo": _ser(self.stereo_entries),
@@ -574,6 +589,8 @@ class CreateTabMixin:
                 self.var_hdcd_mode.set(data["hdcd_mode"])
             if data.get("deemph_mode") in DEEMPH_MODE_GUI_MAP:
                 self.var_deemph_mode.set(data["deemph_mode"])
+            if data.get("album_gain") in ALBUM_GAIN_GUI_MAP:
+                self.var_album_gain.set(data["album_gain"])
             if "gapless" in data:
                 self.var_gapless.set(bool(data["gapless"]))
             if "crossfade" in data:
@@ -1049,6 +1066,9 @@ class CreateTabMixin:
         lufs_mode = LUFS_MODE_GUI_MAP.get(self.var_lufs_mode.get(), "album")
         hdcd_mode = HDCD_MODE_GUI_MAP.get(self.var_hdcd_mode.get(), "off")
         deemphasis_mode = DEEMPH_MODE_GUI_MAP.get(self.var_deemph_mode.get(), "off")
+        sel_gain = ALBUM_GAIN_GUI_MAP.get(self.var_album_gain.get(), "auto")
+        auto_headroom = (sel_gain == "auto")
+        album_gain_db = 0.0 if auto_headroom else float(sel_gain)
         workers = self._workers()
         custom_profile = self.custom_sdm_profile if sdm_order == "custom" else None
         stereo_tracks = [e.track for e in self.stereo_entries]
@@ -1095,6 +1115,8 @@ class CreateTabMixin:
                     deemphasis_mode=deemphasis_mode,
                     target_lufs=target_lufs,
                     lufs_mode=lufs_mode,
+                    gain_db=album_gain_db,
+                    auto_headroom=auto_headroom,
                 )
                 self.after(0, lambda: self._on_build_done(out_path, None))
             except Exception as exc:

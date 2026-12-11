@@ -8,6 +8,7 @@ Generates a 2,048-byte/sector SACD ISO image from .dsf, .dff, or .wv tracks.
 """
 
 import os
+import re
 import struct
 import subprocess
 import tempfile
@@ -27,8 +28,12 @@ from sacd_studio.core.dsd_reader import (
 )
 from sacd_studio.core.dst_encoder import encode_track_to_dst
 from sacd_studio.dsp.loudness import LoudnessInfo, compute_album_lufs
-from sacd_studio.dsp.mastering import compute_target_lufs_gain_db
-from sacd_studio.services.tools_manager import get_parallel_workers
+from sacd_studio.dsp.mastering import (
+    compute_target_lufs_gain_db,
+    deemphasis_ffmpeg_filter,
+    should_apply_hdcd,
+)
+from sacd_studio.services.tools_manager import find_tool_binary, get_parallel_workers
 
 SECTOR_SIZE = 2048
 DSD_FRAME_BYTES_PER_CH = 4704  # 2822400 / 8 / 75 = 4704 bytes/ch per 1/75s frame
@@ -628,6 +633,95 @@ def _measure_single_track_lufs(
     )
 
 
+def _measure_single_track_peak_dbfs(
+    trk: DsdTrack,
+    dc_block: bool = False,
+    hdcd_mode: str = "off",
+    deemphasis_mode: str = "off",
+) -> Optional[float]:
+    """Measure peak amplitude (dBFS) of a PCM source track via FFmpeg volumedetect (returns None for DSD)."""
+    if getattr(trk, "iso_source_path", "") or getattr(trk, "channel_data", None):
+        return None
+    src = trk.source_path or ""
+    if not src or not os.path.isfile(src):
+        return None
+    ext = os.path.splitext(src)[1].lower()
+    if ext in (".dsf", ".dff", ".wv"):
+        return None
+    ffmpeg = find_tool_binary("ffmpeg")
+    if not ffmpeg:
+        return None
+
+    steps: List[str] = []
+    if should_apply_hdcd(src, hdcd_mode, ffmpeg_path=ffmpeg):
+        steps.append("hdcd=disable_autoconvert=0")
+    if dc_block:
+        steps.append("highpass=f=4:p=1")
+    if _resolve_track_deemph(trk, deemphasis_mode):
+        steps.append(deemphasis_ffmpeg_filter(352800.0))
+    steps.append("volumedetect")
+
+    cmd = [ffmpeg, "-v", "info"]
+    start_sec = float(getattr(trk, "start_sec", 0.0) or 0.0)
+    end_sec = getattr(trk, "end_sec", None)
+    if start_sec > 0.0:
+        cmd += ["-ss", f"{start_sec:.6f}"]
+    if end_sec is not None:
+        cmd += ["-to", f"{float(end_sec):.6f}"]
+    cmd += ["-i", src, "-af", ",".join(steps), "-f", "null", "-"]
+    res = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    m = re.search(r"max_volume:\s*([+-]?\d+(?:\.\d+)?)\s*dB", res.stderr or "", re.IGNORECASE)
+    return float(m.group(1)) if m else None
+
+
+def _compute_area_auto_headroom_db(
+    tracks: List[DsdTrack],
+    dc_block: bool = False,
+    hdcd_mode: str = "off",
+    deemphasis_mode: str = "off",
+    workers: int = 0,
+    progress_cb=None,
+    step_offset: int = 0,
+    total_steps: int = 1,
+    cancel_event=None,
+    ceiling_dbfs: float = -6.5,
+) -> float:
+    """
+    Scan peak amplitude across all PCM tracks in `tracks` and return one uniform
+    attenuation (<= 0.0 dB) so the loudest peak in the album stays below `ceiling_dbfs`
+    (-6.5 dBFS keeps 50% DSD64 modulation headroom with margin for 8x upsampling).
+    """
+    if not tracks:
+        return 0.0
+    eff_workers = 1 if workers == 1 else get_parallel_workers(workers)
+    if progress_cb:
+        progress_cb(step_offset, total_steps, "Scanning album peak headroom for SDM safety...")
+
+    def _scan_pk(t: DsdTrack) -> Optional[float]:
+        if cancel_event is not None and cancel_event.is_set():
+            raise BuildCancelledError("Build cancelled by user.")
+        return _measure_single_track_peak_dbfs(t, dc_block=dc_block, hdcd_mode=hdcd_mode, deemphasis_mode=deemphasis_mode)
+
+    if eff_workers > 1 and len(tracks) > 1:
+        with ThreadPoolExecutor(max_workers=min(eff_workers, len(tracks))) as pool:
+            peaks = list(pool.map(_scan_pk, tracks))
+    else:
+        peaks = [_scan_pk(t) for t in tracks]
+
+    valid = [p for p in peaks if p is not None]
+    if not valid:
+        return 0.0
+    max_pk = max(valid)
+    if max_pk <= ceiling_dbfs:
+        return 0.0
+    return max(-24.0, min(0.0, round(float(ceiling_dbfs) - max_pk, 2)))
+
+
 def _compute_area_lufs_gains(
     tracks: List[DsdTrack],
     target_lufs: Optional[float],
@@ -640,10 +734,28 @@ def _compute_area_lufs_gains(
     step_offset: int = 0,
     total_steps: int = 1,
     cancel_event=None,
+    gain_db: float = 0.0,
+    auto_headroom: bool = False,
 ) -> List[float]:
-    """Scan integrated loudness across `tracks` and return linear gain shifts in dB."""
-    if target_lufs is None or not tracks:
-        return [0.0] * len(tracks)
+    """Scan integrated loudness / peak headroom across `tracks` and return linear gain shifts in dB."""
+    if not tracks:
+        return []
+    base_gain = float(gain_db or 0.0)
+    if target_lufs is None:
+        if auto_headroom and abs(base_gain) < 1e-6:
+            hr = _compute_area_auto_headroom_db(
+                tracks,
+                dc_block=dc_block,
+                hdcd_mode=hdcd_mode,
+                deemphasis_mode=deemphasis_mode,
+                workers=workers,
+                progress_cb=progress_cb,
+                step_offset=step_offset,
+                total_steps=total_steps,
+                cancel_event=cancel_event,
+            )
+            return [hr] * len(tracks)
+        return [base_gain] * len(tracks)
 
     tgt = float(target_lufs)
     eff_workers = 1 if workers == 1 else get_parallel_workers(workers)
@@ -662,14 +774,14 @@ def _compute_area_lufs_gains(
         lufs_vals = [_scan(t) for t in tracks]
 
     if (lufs_mode or "album").strip().lower() == "track":
-        return [compute_target_lufs_gain_db(v, tgt) for v in lufs_vals]
+        return [compute_target_lufs_gain_db(v, tgt) + base_gain for v in lufs_vals]
 
     stats = [
         LoudnessInfo(integrated_lufs=v, loudness_range_lu=0.0, true_peak_dbfs=-1.0, replaygain_db=0.0, peak_linear=1.0)
         for v in lufs_vals
     ]
     alb_lufs = compute_album_lufs(stats)
-    alb_gain = compute_target_lufs_gain_db(alb_lufs, tgt)
+    alb_gain = compute_target_lufs_gain_db(alb_lufs, tgt) + base_gain
     return [alb_gain] * len(tracks)
 
 
@@ -816,6 +928,8 @@ def _make_downmixed_stereo_tracks(
     target_lufs: Optional[float] = None,
     lufs_mode: str = "album",
     precomputed_gains: Optional[List[float]] = None,
+    gain_db: float = 0.0,
+    auto_headroom: bool = False,
 ) -> List[DsdTrack]:
     """Generate Stereo 2.0 tracks from multichannel tracks via ITU-R BS.775 downmix."""
     gains = (
@@ -833,6 +947,8 @@ def _make_downmixed_stereo_tracks(
             step_offset=step_offset,
             total_steps=total_steps,
             cancel_event=cancel_event,
+            gain_db=gain_db,
+            auto_headroom=auto_headroom,
         )
     )
     stereo_out: List[DsdTrack] = []
@@ -990,6 +1106,8 @@ def _prepare_area(
     target_lufs: Optional[float] = None,
     lufs_mode: str = "album",
     precomputed_gains: Optional[List[float]] = None,
+    gain_db: float = 0.0,
+    auto_headroom: bool = False,
 ):
     channels = tracks[0].channels
     for t in tracks:
@@ -1034,6 +1152,8 @@ def _prepare_area(
             step_offset=step_offset,
             total_steps=total_steps,
             cancel_event=cancel_event,
+            gain_db=gain_db,
+            auto_headroom=auto_headroom,
         )
     )
 
@@ -1383,13 +1503,16 @@ def build_sacd_iso(
     deemphasis_mode: str = "off",
     target_lufs: Optional[float] = None,
     lufs_mode: str = "album",
+    gain_db: float = 0.0,
+    auto_headroom: bool = False,
 ):
     """
     Build an SACD ISO from stereo tracks (`tracks`), multichannel tracks (`mch_tracks`), or both.
     Supports DST compression, gapless authoring, PCM crossfades, INDEX 00 pre-gaps,
     custom SDM JSON profiles (orders 3-8), mastering DSP (Pre-SDM limiter/soft-clipper,
-    HDCD decode, IEC 60908 de-emphasis, Target LUFS normalization, DC block, phase invert, channel remap),
-    ITU-R BS.775 Auto Dual-Area stereo downmix, lossless ISO track compilation, and parallel encoding.
+    HDCD decode, IEC 60908 de-emphasis, Target LUFS normalization, Album Gain / Peak-Safe Headroom,
+    DC block, phase invert, channel remap), ITU-R BS.775 Auto Dual-Area stereo downmix,
+    lossless ISO track compilation, and parallel encoding.
     """
     stereo_list: List[DsdTrack] = []
     mch_list: List[DsdTrack] = list(mch_tracks) if mch_tracks else []
@@ -1411,7 +1534,7 @@ def build_sacd_iso(
     mch_precomputed_gains: Optional[List[float]] = None
 
     if auto_stereo_downmix and mch_list and not stereo_list:
-        if target_lufs is not None:
+        if target_lufs is not None or auto_headroom or abs(float(gain_db or 0.0)) > 1e-6:
             mch_precomputed_gains = _compute_area_lufs_gains(
                 mch_list,
                 target_lufs=target_lufs,
@@ -1424,6 +1547,8 @@ def build_sacd_iso(
                 step_offset=0,
                 total_steps=total_steps,
                 cancel_event=cancel_event,
+                gain_db=gain_db,
+                auto_headroom=auto_headroom,
             )
         stereo_list = _make_downmixed_stereo_tracks(
             mch_list,
@@ -1446,6 +1571,8 @@ def build_sacd_iso(
             target_lufs=target_lufs,
             lufs_mode=lufs_mode,
             precomputed_gains=mch_precomputed_gains,
+            gain_db=gain_db,
+            auto_headroom=auto_headroom,
         )
         step_cursor += len(mch_list)
 
@@ -1462,6 +1589,7 @@ def build_sacd_iso(
             channel_map=channel_map, workers=workers,
             pre_sdm_limiter=pre_sdm_limiter, hdcd_mode=hdcd_mode, deemphasis_mode=deemphasis_mode,
             target_lufs=target_lufs, lufs_mode=lufs_mode,
+            gain_db=gain_db, auto_headroom=auto_headroom,
         )
         cur_lsn = area1["next_lsn"]
         step_cursor += len(stereo_list)
@@ -1475,6 +1603,7 @@ def build_sacd_iso(
             channel_map=channel_map, workers=workers,
             pre_sdm_limiter=pre_sdm_limiter, hdcd_mode=hdcd_mode, deemphasis_mode=deemphasis_mode,
             target_lufs=target_lufs, lufs_mode=lufs_mode, precomputed_gains=mch_precomputed_gains,
+            gain_db=gain_db, auto_headroom=auto_headroom,
         )
         cur_lsn = area2["next_lsn"]
 

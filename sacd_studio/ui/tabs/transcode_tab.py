@@ -46,11 +46,16 @@ from sacd_studio.ui.theme import (
 
 TC_FMT_GUI_MAP = {"DSF (.dsf)": "dsf", "WavPack (.wv)": "wv"}
 TC_GAIN_GUI_MAP = {
-    "+0 dB": 0.0,
+    "0 dB": 0.0,
+    "-1 dB": -1.0,
+    "-2 dB": -2.0,
+    "-3 dB": -3.0,
+    "-4 dB": -4.0,
+    "-6 dB (SACD Ref)": -6.0,
+    "-9 dB": -9.0,
+    "-12 dB": -12.0,
     "+3 dB": 3.0,
     "+6 dB": 6.0,
-    "-3 dB": -3.0,
-    "-6 dB": -6.0,
 }
 
 
@@ -124,14 +129,14 @@ class TranscodeTabMixin:
         tbl_card.columnconfigure(0, weight=1)
         tbl_card.rowconfigure(0, weight=1)
 
-        tc_wrap = ctk.CTkFrame(tbl_card, fg_color=BG_TABLE, corner_radius=8)
+        tc_wrap = ctk.CTkFrame(tbl_card, fg_color=BG_TABLE, corner_radius=8, border_width=1, border_color=BORDER)
         tc_wrap.grid(row=0, column=0, sticky="nsew", padx=12, pady=12)
         tc_wrap.columnconfigure(0, weight=1)
         tc_wrap.rowconfigure(0, weight=1)
 
         cols = ("num", "file", "rate", "ch", "dur", "fmt")
         self.transcode_tree = ttk.Treeview(
-            tc_wrap, columns=cols, show="headings", selectmode="extended", style="SACD.Treeview"
+            tc_wrap, columns=cols, show="headings", selectmode="extended", style="Studio.Treeview"
         )
         self.transcode_tree.heading("num", text="#")
         self.transcode_tree.heading("file", text="Source File")
@@ -150,10 +155,10 @@ class TranscodeTabMixin:
         self.transcode_tree.tag_configure("odd", background=BG_TABLE)
         self.transcode_tree.tag_configure("even", background=BG_TABLE_ALT)
 
-        tc_scroll = ttk.Scrollbar(tc_wrap, orient="vertical", command=self.transcode_tree.yview)
+        tc_scroll = ttk.Scrollbar(tc_wrap, orient="vertical", command=self.transcode_tree.yview, style="Studio.Vertical.TScrollbar")
         self.transcode_tree.configure(yscrollcommand=tc_scroll.set)
-        self.transcode_tree.grid(row=0, column=0, sticky="nsew", padx=(4, 0), pady=4)
-        tc_scroll.grid(row=0, column=1, sticky="ns", pady=4)
+        self.transcode_tree.grid(row=0, column=0, sticky="nsew", padx=(2, 0), pady=2)
+        tc_scroll.grid(row=0, column=1, sticky="ns", pady=2, padx=(0, 2))
 
         # Output & Mastering DSP Settings Card
         out_card = ctk.CTkFrame(page, fg_color=BG_CARD, border_color=BORDER, border_width=1, corner_radius=12)
