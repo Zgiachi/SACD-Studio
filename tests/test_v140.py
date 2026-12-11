@@ -161,10 +161,19 @@ def _read_dop_wav_to_i32(wav_path: str) -> tuple[np.ndarray, int]:
     return i32, sr
 
 
-def test_1_native_audio_dll_and_devices():
-    print("[Test 1] Native bin/audio_out.dll PE64 exports, device enumeration, & check_tools_status...")
+def test_1_native_audio_dll_and_devices(tmp: Path):
+    print("[Test 1] Native audio_out.dll PE64 exports, FTZ/DAZ SDM check, device enum, & tool manifest...")
     dll_path = find_audio_out_library()
-    assert dll_path and os.path.isfile(dll_path), f"audio_out.dll not found at {dll_path}"
+    if not dll_path or not os.path.isfile(dll_path):
+        assert sys.platform != "win32", "Windows CI must build bin/audio_out.dll before running tests."
+        res = __import__("subprocess").run(
+            [sys.executable, str(ROOT / "scripts" / "build_native.py"), "--target", "windows", "--only", "audio_out", "--out-dir", str(tmp)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        dll_path = str(tmp / "audio_out.dll")
+        assert os.path.isfile(dll_path), f"build_native.py failed to produce {dll_path}: {res.stderr}"
 
     exports = _parse_pe64_exports(dll_path)
     for sym in EXPECTED_DLL_EXPORTS:
@@ -175,6 +184,37 @@ def test_1_native_audio_dll_and_devices():
         for sym in EXPECTED_DLL_EXPORTS:
             assert hasattr(lib, sym), f"ctypes.CDLL missing export {sym}"
 
+    # Verify FTZ/DAZ denormal guards in C source and finite silence-modulation execution
+    sdm_src = (ROOT / "sacd_studio" / "dsp" / "sdm5.c").read_text(encoding="utf-8")
+    assert "_MM_SET_FLUSH_ZERO_MODE" in sdm_src and "_MM_SET_DENORMALS_ZERO_MODE" in sdm_src
+    from sacd_studio.dsp.sdm_native import _SdmStateEx, load_sdm_library
+    from sacd_studio.services.tools_manager import EXTERNAL_TOOL_MANIFEST
+
+    sdm_lib = load_sdm_library()
+    if sdm_lib is not None and hasattr(sdm_lib, "sdm_modulate_ex"):
+        st = _SdmStateEx()
+        zeros = np.zeros(4096, dtype=np.float64)
+        out_b = np.empty(512, dtype=np.uint8)
+        for order_code in (0, 1, 2, 3):
+            sdm_lib.sdm_init(ctypes.byref(st), 42)
+            sdm_lib.sdm_modulate_ex(
+                ctypes.byref(st),
+                zeros.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                out_b.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                4096,
+                order_code,
+                0,
+            )
+            assert all(np.isfinite(st.s[i]) for i in range(10))
+
+    # Validate external tool SHA-256 manifest digests
+    for tool_name, platforms in EXTERNAL_TOOL_MANIFEST.items():
+        assert platforms, f"Empty platform map for {tool_name}"
+        for pkey, spec in platforms.items():
+            digest = str(spec.get("sha256", "")).strip().lower()
+            assert len(digest) == 64 and all(c in "0123456789abcdef" for c in digest), f"Bad sha256 on {tool_name}/{pkey}"
+            assert str(spec.get("url", "")).startswith("https://")
+
     for mode in AUDIO_OUTPUT_MODES:
         devs = list_audio_devices(mode)
         assert isinstance(devs, list) and len(devs) >= 1, f"Empty device list for {mode}"
@@ -184,9 +224,10 @@ def test_1_native_audio_dll_and_devices():
 
     tools = {t["name"]: t for t in check_tools_status()}
     assert "audio_out" in tools, "check_tools_status() missing audio_out entry"
-    assert os.path.isfile(tools["audio_out"]["path"])
-    assert "Missing" not in tools["audio_out"]["status"]
-    print(f"  PASS: Verified all {len(EXPECTED_DLL_EXPORTS)} exports in audio_out.dll & {len(AUDIO_OUTPUT_MODES)} device modes.")
+    if sys.platform == "win32":
+        assert os.path.isfile(tools["audio_out"]["path"])
+        assert "Missing" not in tools["audio_out"]["status"]
+    print(f"  PASS: Verified all {len(EXPECTED_DLL_EXPORTS)} exports in audio_out.dll, FTZ/DAZ SDM, & SHA-256 manifest.")
 
 
 def test_2_dop_pack_unpack_and_wav_roundtrip(tmp: Path):
@@ -438,17 +479,29 @@ def test_5_dop_volume_lock_settings_and_gui_ast(tmp: Path):
     assert DEFAULT_SETTINGS["audio_device_name"] == "System Default"
     assert DEFAULT_SETTINGS["audio_exclusive_rate"] == 88200
 
-    gui_path = str(ROOT / "gui.py")
-    py_compile.compile(gui_path, doraise=True)
-    tree = ast.parse(Path(gui_path).read_text(encoding="utf-8"))
+    ui_dir = ROOT / "sacd_studio" / "ui"
+    py_compile.compile(str(ROOT / "gui.py"), doraise=True)
+    classes = {}
+    for ui_py in sorted(ui_dir.rglob("*.py")):
+        py_compile.compile(str(ui_py), doraise=True)
+        t = ast.parse(ui_py.read_text(encoding="utf-8"), filename=str(ui_py))
+        for n in t.body:
+            if isinstance(n, ast.ClassDef):
+                classes[n.name] = n
 
+    theme_tree = ast.parse((ui_dir / "theme.py").read_text(encoding="utf-8"))
     top_assigns: Dict[str, object] = {}
-    for node in tree.body:
+    for node in theme_tree.body:
         if isinstance(node, ast.Assign):
             for tgt in node.targets:
                 if isinstance(tgt, ast.Name) and tgt.id == "AUDIO_MODE_GUI_MAP":
                     top_assigns[tgt.id] = ast.literal_eval(node.value)
     assert set(top_assigns["AUDIO_MODE_GUI_MAP"].values()) == set(AUDIO_OUTPUT_MODES)  # type: ignore[union-attr]
+
+    app_mix_names = ("SacdBuilderApp", "CreateTabMixin", "ExtractTabMixin", "InspectTabMixin", "BatchTabMixin", "AuditionBarMixin")
+    app_methods = set()
+    for cname in app_mix_names:
+        app_methods.update(n.name for n in classes[cname].body if isinstance(n, ast.FunctionDef))
 
     expected_methods = {
         "ToolsSettingsDialog": {"_on_audio_mode_change", "_refresh_audio_devices", "_save_and_close"},
@@ -461,21 +514,27 @@ def test_5_dop_volume_lock_settings_and_gui_ast(tmp: Path):
         },
     }
     for cls_name, req_methods in expected_methods.items():
-        cls_node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == cls_name)
-        defined = {n.name for n in cls_node.body if isinstance(n, ast.FunctionDef)}
+        if cls_name == "SacdBuilderApp":
+            defined = app_methods
+            nodes_to_walk = [classes[c] for c in app_mix_names]
+        else:
+            cls_node = classes[cls_name]
+            defined = {n.name for n in cls_node.body if isinstance(n, ast.FunctionDef)}
+            nodes_to_walk = [cls_node]
         missing_req = req_methods - defined
         assert not missing_req, f"{cls_name} missing required v1.40 methods: {missing_req}"
         missing_calls = set()
-        for n in ast.walk(cls_node):
-            if (
-                isinstance(n, ast.Call)
-                and isinstance(n.func, ast.Attribute)
-                and isinstance(n.func.value, ast.Name)
-                and n.func.value.id == "self"
-                and n.func.attr.startswith("_")
-                and n.func.attr not in defined
-            ):
-                missing_calls.add(n.func.attr)
+        for root_node in nodes_to_walk:
+            for n in ast.walk(root_node):
+                if (
+                    isinstance(n, ast.Call)
+                    and isinstance(n.func, ast.Attribute)
+                    and isinstance(n.func.value, ast.Name)
+                    and n.func.value.id == "self"
+                    and n.func.attr.startswith("_")
+                    and n.func.attr not in defined
+                ):
+                    missing_calls.add(n.func.attr)
         assert not missing_calls, f"{cls_name} calls undefined self methods: {missing_calls}"
 
     print("  PASS: DoP volume lock, v1.40 settings, & GUI AST integrity verified.")
@@ -484,7 +543,7 @@ def test_5_dop_volume_lock_settings_and_gui_ast(tmp: Path):
 def main():
     with tempfile.TemporaryDirectory(prefix="sacd_v140_tests_") as td:
         tmp = Path(td)
-        test_1_native_audio_dll_and_devices()
+        test_1_native_audio_dll_and_devices(tmp)
         test_2_dop_pack_unpack_and_wav_roundtrip(tmp)
         test_3_iso_and_dsf_dop_bit_exact_parity(tmp)
         test_4_single_instance_concurrency_stress_and_paused_seek(tmp)

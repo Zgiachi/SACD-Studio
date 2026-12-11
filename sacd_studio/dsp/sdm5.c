@@ -27,6 +27,57 @@
 #define EXPORT
 #endif
 
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#include <xmmintrin.h>
+#if defined(_MSC_VER) || defined(__SSE3__) || defined(__x86_64__) || defined(_M_X64)
+#include <pmmintrin.h>
+#endif
+typedef unsigned int sdm_fp_state_t;
+
+static inline sdm_fp_state_t sdm_enable_ftz_daz(void) {
+    unsigned int saved = _mm_getcsr();
+#ifdef _MM_SET_FLUSH_ZERO_MODE
+    _MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_ON);
+#endif
+#ifdef _MM_SET_DENORMALS_ZERO_MODE
+    _MM_SET_DENORMALS_ZERO_MODE(_MM_DENORMALS_ZERO_ON);
+#else
+    _mm_setcsr(_mm_getcsr() | 0x0040u);
+#endif
+    return saved;
+}
+
+static inline void sdm_restore_fp_mode(sdm_fp_state_t saved) {
+    _mm_setcsr(saved);
+}
+#elif defined(__aarch64__) && !defined(_MSC_VER)
+typedef uint64_t sdm_fp_state_t;
+
+static inline sdm_fp_state_t sdm_enable_ftz_daz(void) {
+    uint64_t fpcr = 0;
+    __asm__ __volatile__("mrs %0, fpcr" : "=r"(fpcr));
+    uint64_t next = fpcr | (1ULL << 24);
+    if (next != fpcr) {
+        __asm__ __volatile__("msr fpcr, %0" :: "r"(next));
+    }
+    return fpcr;
+}
+
+static inline void sdm_restore_fp_mode(sdm_fp_state_t saved) {
+    __asm__ __volatile__("msr fpcr, %0" :: "r"(saved));
+}
+#else
+typedef int sdm_fp_state_t;
+
+static inline sdm_fp_state_t sdm_enable_ftz_daz(void) {
+    return 0;
+}
+
+static inline void sdm_restore_fp_mode(sdm_fp_state_t saved) {
+    (void)saved;
+}
+#endif
+
 typedef struct {
     double s1, s2, s3, s4, s5;
     uint32_t rng;
@@ -87,6 +138,7 @@ static inline double next_dither(uint32_t *rng, double *prev_dither, int dither_
  * Legacy 5th-order CRFB API (preserved for backward compatibility).
  */
 EXPORT void sdm5_modulate(sdm5_state_t *st, const double *in, uint8_t *out, size_t n_samples) {
+    sdm_fp_state_t fp_saved = sdm_enable_ftz_daz();
     const double c1 = 0.000816;
     const double c2 = 0.00912;
     const double c3 = 0.0558;
@@ -133,6 +185,7 @@ EXPORT void sdm5_modulate(sdm5_state_t *st, const double *in, uint8_t *out, size
 
     st->s1 = s1; st->s2 = s2; st->s3 = s3; st->s4 = s4; st->s5 = s5;
     st->rng = rng;
+    sdm_restore_fp_mode(fp_saved);
 }
 
 /*
@@ -149,6 +202,7 @@ EXPORT void sdm_modulate_custom(
     double clamp_lim,
     int dither_mode
 ) {
+    sdm_fp_state_t fp_saved = sdm_enable_ftz_daz();
     if (order < 3) order = 3;
     if (order > 8) order = 8;
     if (clamp_lim <= 0.5) clamp_lim = 3.5;
@@ -211,6 +265,7 @@ EXPORT void sdm_modulate_custom(
     }
     st->prev_dither = prev_d;
     st->rng = rng;
+    sdm_restore_fp_mode(fp_saved);
 }
 
 /*
@@ -225,6 +280,7 @@ EXPORT void sdm_modulate_ex(
     int order_mode,
     int dither_mode
 ) {
+    sdm_fp_state_t fp_saved = sdm_enable_ftz_daz();
     size_t n_bytes = n_samples >> 3;
     size_t idx = 0;
     uint32_t rng = st->rng;
@@ -386,6 +442,7 @@ EXPORT void sdm_modulate_ex(
 
     st->prev_dither = prev_d;
     st->rng = rng;
+    sdm_restore_fp_mode(fp_saved);
 }
 
 /*

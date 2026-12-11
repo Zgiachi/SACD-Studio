@@ -27,10 +27,24 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install dependencies & PyInstaller
+      - name: Install dependencies, pytest & PyInstaller
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt pyinstaller
+          pip install -r requirements.txt pyinstaller pytest
+
+      - name: Verify zero compiled binaries tracked in Git
+        shell: pwsh
+        run: |
+          $tracked = git ls-files | Where-Object { $_ -match '\.(exe|dll|so|dylib)$' }
+          if ($tracked) {
+            throw "Compiled binaries must not be tracked in Git: $($tracked -join ', ')"
+          }
+
+      - name: Build native C libraries from source (sdm5.dll & audio_out.dll)
+        run: python scripts/build_native.py
+
+      - name: Fetch & SHA-256 verify external Windows tools (cladst, wavpack, wvunpack)
+        run: python scripts/fetch_tools.py
 
       - name: Ensure FFmpeg is available for CI tests (outside bin/)
         shell: pwsh
@@ -41,19 +55,13 @@ jobs:
             $ffDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           }
           $binFiles = Get-ChildItem "bin" | Select-Object -ExpandProperty Name
-          Write-Host "Bundled bin/ files: $($binFiles -join ', ')"
+          Write-Host "Prepared bin/ files: $($binFiles -join ', ')"
           if ($binFiles -contains "ffmpeg.exe") {
             throw "ffmpeg.exe must NOT be placed inside bin/ before PyInstaller packaging."
           }
 
-      - name: Run v1.20 regression test suite
-        run: python tests/test_v120.py
-
-      - name: Run v1.30 automated test suite
-        run: python tests/test_v130.py
-
-      - name: Run v1.40 automated test suite
-        run: python tests/test_v140.py
+      - name: Run full pytest suite (v1.20 + v1.30 + v1.40)
+        run: pytest -v
 
       - name: Compile portable SACD Studio.exe
         run: |
@@ -63,6 +71,7 @@ jobs:
             --add-data "icon.ico;." `
             --add-data "bin;bin" `
             --collect-all customtkinter `
+            --collect-submodules sacd_studio `
             gui.py
 
       - name: Verify executable & generate SHA-256

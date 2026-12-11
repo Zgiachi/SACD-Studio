@@ -30,23 +30,23 @@ import sys
 import tempfile
 import time
 
-from analyzer import (
+from sacd_studio.dsp.analyzer import (
     compute_dsd_spectrum_and_waveform,
     compute_file_analysis,
     compute_sdm_comparison_curves,
     render_analysis_image,
 )
-from dsd_reader import (
+from sacd_studio.core.dsd_reader import (
     load_sdm_profile,
     probe_cue_tracks,
     probe_dsd_track,
     probe_iso_tracks,
     transcode_high_dsd_to_file,
 )
-from metadata_lookup import search_musicbrainz_releases
-from sacd_builder import build_sacd_iso
-from sacd_editor import convert_2064_to_2048_iso, patch_sacd_iso_metadata
-from sacd_extractor import (
+from sacd_studio.services.metadata_lookup import search_musicbrainz_releases
+from sacd_studio.core.sacd_builder import build_sacd_iso
+from sacd_studio.core.sacd_editor import convert_2064_to_2048_iso, patch_sacd_iso_metadata
+from sacd_studio.core.sacd_extractor import (
     DEFAULT_FILENAME_TEMPLATE,
     _extract_raw_frames,
     _produce_dsf_from_frames,
@@ -56,9 +56,9 @@ from sacd_extractor import (
     scan_sacd_area_loudness,
     verify_sacd_iso,
 )
-from sacd_reauthor import reauthor_sacd_iso
-from tools_manager import APP_VERSION, check_tools_status
-from watch_folder import WatchFolderService
+from sacd_studio.core.sacd_reauthor import reauthor_sacd_iso
+from sacd_studio.services.tools_manager import APP_VERSION, check_tools_status
+from sacd_studio.services.watch_folder import WatchFolderService
 
 
 def _probe_list(paths):
@@ -515,7 +515,13 @@ def _run_build(argv):
 
 
 def main():
-    cmd = sys.argv[1].lower() if len(sys.argv) > 1 else ""
+    if len(sys.argv) <= 1:
+        from sacd_studio.ui.main_window import launch_gui
+
+        launch_gui()
+        return
+
+    cmd = sys.argv[1].lower()
     if cmd == "extract":
         _run_extract(sys.argv[2:])
     elif cmd == "inspect":
