@@ -4,5 +4,12 @@ from sacd_studio.ui.tabs.batch_tab import BatchTabMixin
 from sacd_studio.ui.tabs.create_tab import CreateTabMixin
 from sacd_studio.ui.tabs.extract_tab import ExtractTabMixin
 from sacd_studio.ui.tabs.inspect_tab import InspectTabMixin
+from sacd_studio.ui.tabs.transcode_tab import TranscodeTabMixin
 
-__all__ = ["CreateTabMixin", "ExtractTabMixin", "InspectTabMixin", "BatchTabMixin"]
+__all__ = [
+    "CreateTabMixin",
+    "ExtractTabMixin",
+    "InspectTabMixin",
+    "BatchTabMixin",
+    "TranscodeTabMixin",
+]

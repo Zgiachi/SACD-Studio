@@ -40,6 +40,7 @@ from sacd_studio.core.sacd_extractor import (
     _find_cladst,
     _produce_dsf_from_frames,
     _write_dff,
+    _write_dsf_from_interleaved_frames,
     find_ffmpeg,
 )
 from sacd_studio.services.tools_manager import find_audio_out_library, find_tool_binary
@@ -51,6 +52,31 @@ AUDIO_OUTPUT_MODES = ("wasapi_shared", "wasapi_exclusive", "wasapi_dop", "asio")
 _AUDIO_LIB_LOCK = threading.Lock()
 _AUDIO_LIB_INSTANCE: Optional[ctypes.CDLL] = None
 _AUDIO_LIB_PATH: Optional[str] = None
+
+_GLOBAL_PLAYER_LOCK = threading.Lock()
+_GLOBAL_ACTIVE_PLAYER: Optional["QuickAuditionPlayer"] = None
+
+
+def _claim_global_player(player: "QuickAuditionPlayer") -> None:
+    """Ensure only one QuickAuditionPlayer instance across the process can hold audio hardware."""
+    global _GLOBAL_ACTIVE_PLAYER
+    prev: Optional["QuickAuditionPlayer"] = None
+    with _GLOBAL_PLAYER_LOCK:
+        if _GLOBAL_ACTIVE_PLAYER is not None and _GLOBAL_ACTIVE_PLAYER is not player:
+            prev = _GLOBAL_ACTIVE_PLAYER
+        _GLOBAL_ACTIVE_PLAYER = player
+    if prev is not None:
+        try:
+            prev.stop()
+        except Exception:
+            pass
+
+
+def _release_global_player(player: "QuickAuditionPlayer") -> None:
+    global _GLOBAL_ACTIVE_PLAYER
+    with _GLOBAL_PLAYER_LOCK:
+        if _GLOBAL_ACTIVE_PLAYER is player:
+            _GLOBAL_ACTIVE_PLAYER = None
 
 
 def dop_sample_rate_for_dsd(dsd_rate: int) -> int:
@@ -203,6 +229,12 @@ def _load_audio_out_dll() -> Optional[ctypes.CDLL]:
             lib.audio_is_finished.restype = ctypes.c_int
             lib.audio_close.argtypes = []
             lib.audio_close.restype = None
+            if hasattr(lib, "audio_get_stream_id"):
+                lib.audio_get_stream_id.argtypes = []
+                lib.audio_get_stream_id.restype = ctypes.c_uint64
+            if hasattr(lib, "audio_write_stream"):
+                lib.audio_write_stream.argtypes = [ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+                lib.audio_write_stream.restype = ctypes.c_int
             _AUDIO_LIB_INSTANCE = lib
             _AUDIO_LIB_PATH = path
             return lib
@@ -248,6 +280,7 @@ class _MciWorkerThread:
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
         self._open = False
+        self._ever_opened = False
 
     def _ensure_started(self) -> None:
         with self._lock:
@@ -272,13 +305,22 @@ class _MciWorkerThread:
             cmd, resp_q = item
             try:
                 if cmd.startswith("open "):
-                    self._open = True
+                    for pre_c in (f"stop {self.alias}", f"close {self.alias}", "stop all", "close all"):
+                        try:
+                            self._raw_mci(pre_c)
+                        except Exception:
+                            pass
+                    self._ever_opened = True
                 res = self._raw_mci(cmd)
-                if cmd.startswith("close "):
+                if cmd.startswith("open "):
+                    self._open = True
+                elif cmd.startswith("close "):
                     self._open = False
                 if resp_q is not None:
                     resp_q.put((True, res))
             except Exception as exc:
+                if cmd.startswith("open "):
+                    self._open = False
                 if resp_q is not None:
                     resp_q.put((False, exc))
 
@@ -296,7 +338,9 @@ class _MciWorkerThread:
     def close_quiet(self) -> None:
         if sys.platform != "win32":
             return
-        for c in (f"stop {self.alias}", f"close {self.alias}"):
+        if not self._ever_opened and not self._open:
+            return
+        for c in (f"stop {self.alias}", f"close {self.alias}", "stop all", "close all"):
             try:
                 self.call(c)
             except Exception:
@@ -308,12 +352,15 @@ class QuickAuditionPlayer:
     def __init__(self):
         self._tmp_dir = tempfile.mkdtemp(prefix="sacd_audition_")
         self._lock = threading.Lock()
+        self._backend_op_lock = threading.Lock()
         self._proc: Optional[subprocess.Popen] = None
+        self._all_play_procs: set = set()
         self._active_render_procs: set = set()
         self._render_cancel: threading.Event = threading.Event()
         self._feeder_thread: Optional[threading.Thread] = None
         self._feeder_stop: threading.Event = threading.Event()
         self._dll_active: bool = False
+        self._dll_stream_id: int = 0
         self._dll_sr: int = 48000
         self._dll_start_frame: int = 0
         self._mci_worker = _MciWorkerThread("sacd_audition")
@@ -388,6 +435,7 @@ class QuickAuditionPlayer:
 
     def cleanup(self) -> None:
         self.stop()
+        _release_global_player(self)
         if os.path.isdir(self._tmp_dir):
             try:
                 shutil.rmtree(self._tmp_dir, ignore_errors=True)
@@ -522,7 +570,7 @@ class QuickAuditionPlayer:
         codec = "pcm_s24le" if int(bit_depth) == 24 else "pcm_s16le"
         with tempfile.TemporaryDirectory(prefix="sacd_aud_tmp_") as sub:
             tmp_dsf = os.path.join(sub, "track.dsf")
-            _produce_dsf_from_frames(frames, is_dst, area.channels, area.sample_rate, tmp_dsf, b"")
+            self._produce_dsf_cancellable(frames, is_dst, area.channels, area.sample_rate, tmp_dsf, cancel_event=cancel_event)
             if cancel_event is not None and cancel_event.is_set():
                 raise InterruptedError("Audition render cancelled.")
             cmd = [ffmpeg, "-y", "-v", "error", "-i", tmp_dsf]
@@ -535,6 +583,26 @@ class QuickAuditionPlayer:
             if res.returncode != 0 or not os.path.isfile(out_wav):
                 raise RuntimeError(f"Audition render failed: {(res.stderr or res.stdout).strip()}")
         return out_wav
+
+    def _produce_dsf_cancellable(
+        self,
+        frames: List[bytes],
+        is_dst: bool,
+        channels: int,
+        sample_rate: int,
+        target_dsf: str,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> None:
+        if not is_dst:
+            _write_dsf_from_interleaved_frames(frames, channels, sample_rate, target_dsf, b"")
+            return
+        cladst = _find_cladst()
+        with tempfile.TemporaryDirectory(prefix="sacd_ext_c_") as sub:
+            tmp_dst_dff = os.path.join(sub, "dst.dff")
+            _write_dff(frames, channels, sample_rate, tmp_dst_dff, is_dst=True)
+            res = self._run_cancellable([cladst, "-d", "-f", tmp_dst_dff, target_dsf], cancel_event=cancel_event)
+            if res.returncode != 0 or not os.path.isfile(target_dsf):
+                raise RuntimeError(f"DST decode failed: {(res.stderr or res.stdout).strip()}")
 
     def prepare_iso_track_dop(
         self,
@@ -690,6 +758,7 @@ class QuickAuditionPlayer:
         self._feeder_stop.set()
         ft = self._feeder_thread
         self._feeder_thread = None
+        self._dll_stream_id = 0
 
         if self._dll_active:
             lib = _load_audio_out_dll()
@@ -700,36 +769,54 @@ class QuickAuditionPlayer:
                     pass
             self._dll_active = False
 
-        if sys.platform == "win32" and self._mci_open:
+        if sys.platform == "win32" and (self._mci_open or self._mci_worker._ever_opened):
             self._mci_worker.close_quiet()
             self._mci_open = False
 
+        procs: list = []
         if self._proc is not None:
-            try:
-                self._proc.terminate()
-                self._proc.wait(timeout=1.0)
-            except Exception:
-                try:
-                    self._proc.kill()
-                except Exception:
-                    pass
+            procs.append(self._proc)
+            self._all_play_procs.discard(self._proc)
             self._proc = None
-
-        self._render_cancel.set()
-        procs = list(self._active_render_procs)
-        return ft, procs
-
-    def _finish_teardown(self, ft: Optional[threading.Thread], procs: list) -> None:
-        """Terminate subprocesses and join feeder thread outside `self._lock` to prevent deadlock."""
+        if self._all_play_procs:
+            procs.extend(self._all_play_procs)
+            self._all_play_procs.clear()
         for p in procs:
             try:
                 p.terminate()
-                p.wait(timeout=0.3)
             except Exception:
-                try:
+                pass
+
+        procs.extend(self._active_render_procs)
+        return ft, procs
+
+    def _kill_procs_fast(self, procs: list) -> None:
+        if not procs:
+            return
+        for p in procs:
+            try:
+                if p.poll() is None:
+                    p.terminate()
+            except Exception:
+                pass
+        deadline = time.monotonic() + 0.15
+        for p in procs:
+            try:
+                if p.poll() is None:
+                    rem = max(0.0, deadline - time.monotonic())
+                    p.wait(timeout=rem)
+            except Exception:
+                pass
+            try:
+                if p.poll() is None:
                     p.kill()
-                except Exception:
-                    pass
+                    p.wait(timeout=0.1)
+            except Exception:
+                pass
+
+    def _finish_teardown(self, ft: Optional[threading.Thread], procs: list) -> None:
+        """Terminate subprocesses and join feeder thread outside `self._lock` to prevent deadlock."""
+        self._kill_procs_fast(procs)
         if ft is not None and ft is not threading.current_thread():
             ft.join(timeout=2.5)
 
@@ -737,16 +824,32 @@ class QuickAuditionPlayer:
         """Invalidate prior loads, stop active audio/renders atomically, and return new `_play_gen`."""
         with self._lock:
             self._play_gen += 1
-            new_gen = self._play_gen
-            ft, procs = self._stop_backend_locked()
+            stop_gen = self._play_gen
+            self._render_cancel.set()
+            self._feeder_stop.set()
             self._state = "stopped"
-        self._finish_teardown(ft, procs)
-        return new_gen
+        with self._backend_op_lock:
+            ft: Optional[threading.Thread] = None
+            procs: list = []
+            with self._lock:
+                if self._play_gen == stop_gen:
+                    ft, procs = self._stop_backend_locked()
+            self._finish_teardown(ft, procs)
+        return stop_gen
 
-    def _feeder_loop(self, wav_path: str, pos_sec: float, is_dop: bool, stop_evt: threading.Event, gen: int) -> None:
+    def _feeder_loop(
+        self,
+        wav_path: str,
+        pos_sec: float,
+        is_dop: bool,
+        stop_evt: threading.Event,
+        gen: int,
+        stream_id: int = 0,
+    ) -> None:
         lib = _load_audio_out_dll()
         if lib is None:
             return
+        use_stream_api = bool(stream_id and hasattr(lib, "audio_write_stream"))
         try:
             with wave.open(wav_path, "rb") as w:
                 ch = w.getnchannels()
@@ -769,7 +872,7 @@ class QuickAuditionPlayer:
                         pad[:, 1:4] = u8
                         feed = np.ascontiguousarray(pad).tobytes()
                     elif sw == 2:
-                        # If shared float or 32-bit device wasn't converted -> int16->int32 left-shifted
+                        # int16 -> int32 left-shifted for shared float/24-bit or exclusive 24-in-32
                         s16 = np.frombuffer(raw, dtype="<i2").astype(np.int32)
                         feed = np.ascontiguousarray(s16 << 16).astype("<i4").tobytes()
                     elif sw == 4:
@@ -784,7 +887,10 @@ class QuickAuditionPlayer:
                     max_chunk = max(frame_bytes, (65536 // frame_bytes) * frame_bytes)
                     while off < total_b and not stop_evt.is_set():
                         chunk_bytes = bytes(mv[off : off + max_chunk])
-                        rc = lib.audio_write(chunk_bytes, len(chunk_bytes))
+                        if use_stream_api:
+                            rc = lib.audio_write_stream(stream_id, chunk_bytes, len(chunk_bytes))
+                        else:
+                            rc = lib.audio_write(chunk_bytes, len(chunk_bytes))
                         if rc < 0:
                             return
                         if rc == 0:
@@ -792,7 +898,8 @@ class QuickAuditionPlayer:
                         else:
                             off += rc
             if not stop_evt.is_set():
-                lib.audio_set_eof()
+                if not stream_id or not hasattr(lib, "audio_get_stream_id") or int(lib.audio_get_stream_id()) == stream_id:
+                    lib.audio_set_eof()
         except Exception:
             pass
 
@@ -801,118 +908,128 @@ class QuickAuditionPlayer:
         Atomically check generation and start audio output.
         Returns True if playback started cleanly, False if superseded by a newer generation.
         """
-        with self._lock:
-            if expected_gen != self._play_gen:
-                return False
-            ft, procs = self._stop_backend_locked()
+        _claim_global_player(self)
+        with self._backend_op_lock:
+            with self._lock:
+                if expected_gen != self._play_gen:
+                    return False
+                ft, procs = self._stop_backend_locked()
 
-        self._finish_teardown(ft, procs)
+            self._finish_teardown(ft, procs)
 
-        with self._lock:
-            if expected_gen != self._play_gen:
-                return False
+            with self._lock:
+                if expected_gen != self._play_gen:
+                    return False
 
-            self._current_wav = wav_path
-            self._playing_dop = bool(is_dop)
-            self._duration_sec = self._wav_duration(wav_path)
-            pos_sec = max(0.0, min(pos_sec, max(0.0, self._duration_sec - 0.05)))
+                self._current_wav = wav_path
+                self._playing_dop = bool(is_dop)
+                self._duration_sec = self._wav_duration(wav_path)
+                pos_sec = max(0.0, min(pos_sec, max(0.0, self._duration_sec - 0.05)))
 
-            if self._test_backend_hook is not None:
-                self._test_backend_hook(wav_path, bool(is_dop), expected_gen)
+                if self._test_backend_hook is not None:
+                    self._test_backend_hook(wav_path, bool(is_dop), expected_gen)
+                    self._play_offset_sec = pos_sec
+                    self._play_started_ts = time.monotonic()
+                    self._state = "playing"
+                    return True
+
+                if sys.platform == "win32":
+                    def _start_mci_win() -> None:
+                        safe_path = wav_path.replace('"', "")
+                        alias = self._mci_worker.alias
+                        try:
+                            self._mci_worker.call(f'open "{safe_path}" type waveaudio alias {alias}')
+                            self._mci_open = True
+                            self._mci_worker.call(f"set {alias} time format milliseconds")
+                            try:
+                                self._mci_worker.call(f"setaudio {alias} volume to {self._volume * 10}")
+                            except Exception:
+                                pass
+                            ms = int(round(pos_sec * 1000.0))
+                            self._mci_worker.call(f"play {alias} from {ms}")
+                        except Exception:
+                            self._mci_worker.close_quiet()
+                            self._mci_open = False
+                            raise
+
+                    lib = _load_audio_out_dll()
+                    if lib is not None:
+                        with wave.open(wav_path, "rb") as w:
+                            sr = w.getframerate()
+                            ch = w.getnchannels()
+                        err_buf = ctypes.create_string_buffer(512)
+                        mode = self._output_mode
+                        use_dll = True
+                        if mode == "asio":
+                            rc = lib.audio_open_asio(
+                                self._device_id.encode("utf-8"),
+                                sr,
+                                ch,
+                                1 if is_dop else 0,
+                                err_buf,
+                                len(err_buf),
+                            )
+                            if rc != 0:
+                                raise RuntimeError(err_buf.value.decode("utf-8", errors="replace") or "ASIO open failed.")
+                        else:
+                            excl = 1 if (mode in ("wasapi_exclusive", "wasapi_dop") or is_dop) else 0
+                            rc = lib.audio_open_wasapi(
+                                self._device_id.encode("utf-8"),
+                                excl,
+                                sr,
+                                ch,
+                                32,
+                                24,
+                                0,
+                                1 if is_dop else 0,
+                                err_buf,
+                                len(err_buf),
+                            )
+                            if rc != 0:
+                                if mode == "wasapi_shared" and not is_dop:
+                                    use_dll = False
+                                else:
+                                    raise RuntimeError(err_buf.value.decode("utf-8", errors="replace") or "WASAPI open failed.")
+
+                        if use_dll:
+                            stream_id = int(lib.audio_get_stream_id()) if hasattr(lib, "audio_get_stream_id") else 0
+                            lib.audio_set_volume(ctypes.c_float(1.0 if is_dop else (self._volume / 100.0)))
+                            self._dll_active = True
+                            self._dll_stream_id = stream_id
+                            self._dll_sr = sr
+                            self._dll_start_frame = int(round(pos_sec * sr))
+                            self._feeder_stop = threading.Event()
+                            self._feeder_thread = threading.Thread(
+                                target=self._feeder_loop,
+                                args=(wav_path, pos_sec, is_dop, self._feeder_stop, expected_gen, stream_id),
+                                daemon=True,
+                                name="SacdAudioFeeder",
+                            )
+                            self._feeder_thread.start()
+                        else:
+                            _start_mci_win()
+                    else:
+                        if is_dop or self._output_mode != "wasapi_shared":
+                            raise RuntimeError("Native DoP/Exclusive/ASIO playback requires bin/audio_out.dll.")
+                        _start_mci_win()
+                else:
+                    ffplay = find_tool_binary("ffplay")
+                    if not ffplay:
+                        raise FileNotFoundError("ffplay not found for audio audition.")
+                    vol = 100 if is_dop else self._volume
+                    cmd = [
+                        ffplay, "-nodisp", "-autoexit", "-loglevel", "quiet",
+                        "-volume", str(vol),
+                        "-ss", f"{pos_sec:.3f}",
+                        wav_path,
+                    ]
+                    self._proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    self._all_play_procs.add(self._proc)
+
                 self._play_offset_sec = pos_sec
                 self._play_started_ts = time.monotonic()
                 self._state = "playing"
                 return True
-
-            if sys.platform == "win32":
-                def _start_mci_win() -> None:
-                    safe_path = wav_path.replace('"', "")
-                    alias = self._mci_worker.alias
-                    self._mci_worker.call(f'open "{safe_path}" type waveaudio alias {alias}')
-                    self._mci_open = True
-                    self._mci_worker.call(f"set {alias} time format milliseconds")
-                    try:
-                        self._mci_worker.call(f"setaudio {alias} volume to {self._volume * 10}")
-                    except Exception:
-                        pass
-                    ms = int(round(pos_sec * 1000.0))
-                    self._mci_worker.call(f"play {alias} from {ms}")
-
-                lib = _load_audio_out_dll()
-                if lib is not None:
-                    with wave.open(wav_path, "rb") as w:
-                        sr = w.getframerate()
-                        ch = w.getnchannels()
-                    err_buf = ctypes.create_string_buffer(512)
-                    mode = self._output_mode
-                    use_dll = True
-                    if mode == "asio":
-                        rc = lib.audio_open_asio(
-                            self._device_id.encode("utf-8"),
-                            sr,
-                            ch,
-                            1 if is_dop else 0,
-                            err_buf,
-                            len(err_buf),
-                        )
-                        if rc != 0:
-                            raise RuntimeError(err_buf.value.decode("utf-8", errors="replace") or "ASIO open failed.")
-                    else:
-                        excl = 1 if (mode in ("wasapi_exclusive", "wasapi_dop") or is_dop) else 0
-                        rc = lib.audio_open_wasapi(
-                            self._device_id.encode("utf-8"),
-                            excl,
-                            sr,
-                            ch,
-                            32,
-                            24,
-                            0,
-                            1 if is_dop else 0,
-                            err_buf,
-                            len(err_buf),
-                        )
-                        if rc != 0:
-                            if mode == "wasapi_shared" and not is_dop:
-                                use_dll = False
-                            else:
-                                raise RuntimeError(err_buf.value.decode("utf-8", errors="replace") or "WASAPI open failed.")
-
-                    if use_dll:
-                        lib.audio_set_volume(ctypes.c_float(1.0 if is_dop else (self._volume / 100.0)))
-                        self._dll_active = True
-                        self._dll_sr = sr
-                        self._dll_start_frame = int(round(pos_sec * sr))
-                        self._feeder_stop = threading.Event()
-                        self._feeder_thread = threading.Thread(
-                            target=self._feeder_loop,
-                            args=(wav_path, pos_sec, is_dop, self._feeder_stop, expected_gen),
-                            daemon=True,
-                            name="SacdAudioFeeder",
-                        )
-                        self._feeder_thread.start()
-                    else:
-                        _start_mci_win()
-                else:
-                    if is_dop or self._output_mode != "wasapi_shared":
-                        raise RuntimeError("Native DoP/Exclusive/ASIO playback requires bin/audio_out.dll.")
-                    _start_mci_win()
-            else:
-                ffplay = find_tool_binary("ffplay")
-                if not ffplay:
-                    raise FileNotFoundError("ffplay not found for audio audition.")
-                vol = 100 if is_dop else self._volume
-                cmd = [
-                    ffplay, "-nodisp", "-autoexit", "-loglevel", "quiet",
-                    "-volume", str(vol),
-                    "-ss", f"{pos_sec:.3f}",
-                    wav_path,
-                ]
-                self._proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-            self._play_offset_sec = pos_sec
-            self._play_started_ts = time.monotonic()
-            self._state = "playing"
-            return True
 
     def _play_wav_from(self, wav_path: str, pos_sec: float = 0.0, is_dop: bool = False) -> None:
         with self._lock:
@@ -977,17 +1094,32 @@ class QuickAuditionPlayer:
         phase_invert: bool = False,
         channel_map: str = "default",
     ) -> None:
+        _claim_global_player(self)
         with self._lock:
             self._play_gen += 1
             seq = self._play_gen
-            ft, procs = self._stop_backend_locked()
+            self._render_cancel.set()
+            self._feeder_stop.set()
             self._render_cancel = threading.Event()
             cancel_evt = self._render_cancel
+            self._current_wav = None
+            self._wav_mastered = None
+            self._wav_raw = None
+            self._wav_dop = None
+            self._duration_sec = 0.0
+            self._play_offset_sec = 0.0
+            self._playing_dop = False
             self._state = "loading"
             self._current_label = label or f"{track.index:02d} - {track.title}"
             out_mode = self._output_mode
             excl_rate = self._exclusive_rate
-        self._finish_teardown(ft, procs)
+        with self._backend_op_lock:
+            ft: Optional[threading.Thread] = None
+            procs: list = []
+            with self._lock:
+                if self._play_gen == seq:
+                    ft, procs = self._stop_backend_locked()
+            self._finish_teardown(ft, procs)
 
         def _render_pcm_pair(hi_res: bool) -> Tuple[str, str]:
             target_sr = excl_rate if hi_res else 48000
@@ -1072,10 +1204,12 @@ class QuickAuditionPlayer:
             except InterruptedError:
                 pass
             except Exception as exc:
+                notify_err = False
                 with self._lock:
-                    if seq == self._play_gen:
+                    if seq == self._play_gen and not cancel_evt.is_set():
                         self._state = "stopped"
-                if on_error:
+                        notify_err = True
+                if notify_err and on_error:
                     on_error(str(exc))
 
         threading.Thread(target=worker, daemon=True, name="SacdAuditionLoader").start()
@@ -1097,17 +1231,32 @@ class QuickAuditionPlayer:
         end_sec: Optional[float] = None,
     ) -> None:
         """Audition a local audio file (`.dsf`, `.dff`, `.wv`, `.flac`, `.wav`, `.aiff`, `.m4a`) or CUE slice."""
+        _claim_global_player(self)
         with self._lock:
             self._play_gen += 1
             seq = self._play_gen
-            ft, procs = self._stop_backend_locked()
+            self._render_cancel.set()
+            self._feeder_stop.set()
             self._render_cancel = threading.Event()
             cancel_evt = self._render_cancel
+            self._current_wav = None
+            self._wav_mastered = None
+            self._wav_raw = None
+            self._wav_dop = None
+            self._duration_sec = 0.0
+            self._play_offset_sec = 0.0
+            self._playing_dop = False
             self._state = "loading"
             self._current_label = label or os.path.basename(file_path)
             out_mode = self._output_mode
             excl_rate = self._exclusive_rate
-        self._finish_teardown(ft, procs)
+        with self._backend_op_lock:
+            ft: Optional[threading.Thread] = None
+            procs: list = []
+            with self._lock:
+                if self._play_gen == seq:
+                    ft, procs = self._stop_backend_locked()
+            self._finish_teardown(ft, procs)
 
         def _render_pcm_pair(hi_res: bool) -> Tuple[str, str]:
             target_sr = excl_rate if hi_res else 48000
@@ -1195,10 +1344,12 @@ class QuickAuditionPlayer:
             except InterruptedError:
                 pass
             except Exception as exc:
+                notify_err = False
                 with self._lock:
-                    if seq == self._play_gen:
+                    if seq == self._play_gen and not cancel_evt.is_set():
                         self._state = "stopped"
-                if on_error:
+                        notify_err = True
+                if notify_err and on_error:
                     on_error(str(exc))
 
         threading.Thread(target=worker, daemon=True, name="SacdAuditionLoader").start()
@@ -1227,7 +1378,7 @@ class QuickAuditionPlayer:
         with self._lock:
             new_mode = "raw" if self._ab_mode == "mastered" else "mastered"
             self._ab_mode = new_mode
-            if self._playing_dop:
+            if self._playing_dop or self._state not in ("playing", "paused"):
                 return new_mode
             cand = self._wav_mastered if new_mode == "mastered" else self._wav_raw
             if cand and os.path.isfile(cand):
@@ -1249,7 +1400,7 @@ class QuickAuditionPlayer:
         is_dop = False
         target_gen = 0
         with self._lock:
-            if not self._current_wav:
+            if not self._current_wav or self._state not in ("playing", "paused"):
                 return self._state
             if self._state == "playing":
                 self._play_offset_sec = self._current_pos_locked()
@@ -1261,15 +1412,17 @@ class QuickAuditionPlayer:
                     self._mci_worker.call(f"pause {self._mci_worker.alias}")
                 else:
                     if self._proc is not None:
+                        p = self._proc
+                        self._proc = None
+                        self._all_play_procs.discard(p)
                         try:
-                            self._proc.terminate()
-                            self._proc.wait(timeout=1.0)
+                            p.terminate()
+                            p.wait(timeout=0.3)
                         except Exception:
                             try:
-                                self._proc.kill()
+                                p.kill()
                             except Exception:
                                 pass
-                        self._proc = None
                 self._state = "paused"
                 return self._state
             elif self._state == "paused":
@@ -1306,7 +1459,7 @@ class QuickAuditionPlayer:
         paused_only = False
         with self._lock:
             wav = self._current_wav
-            if not wav:
+            if not wav or self._state not in ("playing", "paused"):
                 return
             is_dop = self._playing_dop
             sec = max(0.0, min(sec, max(0.0, self._duration_sec - 0.05)))
@@ -1327,10 +1480,26 @@ class QuickAuditionPlayer:
         self._start_playback(wav, sec, is_dop, target_gen)
 
     def stop(self) -> None:
-        self._cancel_inflight()
         with self._lock:
+            self._play_gen += 1
+            stop_gen = self._play_gen
+            self._render_cancel.set()
+            self._feeder_stop.set()
+            self._current_wav = None
+            self._wav_mastered = None
+            self._wav_raw = None
+            self._wav_dop = None
+            self._duration_sec = 0.0
             self._play_offset_sec = 0.0
             self._playing_dop = False
+            self._state = "stopped"
+        with self._backend_op_lock:
+            ft: Optional[threading.Thread] = None
+            procs: list = []
+            with self._lock:
+                if self._play_gen == stop_gen:
+                    ft, procs = self._stop_backend_locked()
+            self._finish_teardown(ft, procs)
 
     def get_status(self) -> Tuple[float, float, str, str]:
         """Return `(position_sec, duration_sec, state, track_label)`."""
@@ -1373,6 +1542,7 @@ class QuickAuditionPlayer:
                         pass
                 if result is None:
                     if self._proc is not None and self._proc.poll() is not None:
+                        self._all_play_procs.discard(self._proc)
                         self._proc = None
                         self._state = "stopped"
                         self._play_offset_sec = 0.0

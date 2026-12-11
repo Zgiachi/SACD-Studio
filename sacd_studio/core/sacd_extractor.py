@@ -30,10 +30,15 @@ from sacd_studio.core.flac_utils import (
 )
 from sacd_studio.dsp.loudness import (
     LoudnessInfo,
+    compute_album_lufs,
     compute_album_replaygain,
     format_rg_gain,
     format_rg_peak,
     scan_audio_loudness,
+)
+from sacd_studio.dsp.mastering import (
+    compute_target_lufs_gain_db,
+    deemphasis_ffmpeg_filter,
 )
 from sacd_studio.core.sacd_builder import genre_name_from_index
 from sacd_studio.services.tools_manager import find_tool_binary, get_parallel_workers
@@ -530,8 +535,9 @@ def _build_pcm_af_filter(
     dc_block: bool = False,
     phase_invert: bool = False,
     channel_map: str = "default",
+    deemphasis: bool = False,
 ) -> Optional[str]:
-    """Build FFmpeg -af filter chain for DSD->PCM DSP, ultrasonic LPF, BS.775 downmix, gain, and limiter."""
+    """Build FFmpeg -af filter chain for DSD->PCM DSP, ultrasonic LPF, de-emphasis, BS.775 downmix, gain, and limiter."""
     filters: List[str] = []
     if dc_block:
         filters.append("highpass=f=4:p=1")
@@ -540,6 +546,8 @@ def _build_pcm_af_filter(
         hz = int(pcm_lpf_hz)
         filters.append(f"lowpass=f={hz}:p=2")
         filters.append(f"lowpass=f={hz}:p=2")
+    if deemphasis:
+        filters.append(deemphasis_ffmpeg_filter(352800.0))
 
     cmap = (channel_map or "default").strip().lower()
     if cmap == "swap_lr" and channels >= 2:
@@ -564,9 +572,12 @@ def _build_pcm_af_filter(
         filters.append("volume=-1")
     if pcm_gain_db and abs(pcm_gain_db) > 1e-6:
         filters.append(f"volume={pcm_gain_db:g}dB")
-    if (limiter_mode or "off").lower() == "limiter":
+    lim = (limiter_mode or "off").lower()
+    if lim == "limiter":
         # -0.1 dBFS ceiling (10^(-0.1/20) = 0.98855), level=0 disables automatic input pre-gain
         filters.append("alimiter=limit=0.98855:attack=1.5:release=50:level=0:asc=1")
+    elif lim == "soft_clip":
+        filters.append("asoftclip=type=tanh:threshold=0.80:output=0.98855")
     return ",".join(filters) if filters else None
 
 
@@ -683,6 +694,8 @@ def scan_sacd_track_loudness(
     dc_block: bool = False,
     phase_invert: bool = False,
     channel_map: str = "default",
+    deemphasis: bool = False,
+    include_dr: bool = True,
 ) -> LoudnessInfo:
     """Decode one SACD track to a temporary DSF and scan LUFS + True Peak + DR14 via FFmpeg."""
     ffmpeg = find_ffmpeg()
@@ -700,11 +713,12 @@ def scan_sacd_track_loudness(
         dc_block=dc_block,
         phase_invert=phase_invert,
         channel_map=channel_map,
+        deemphasis=deemphasis,
     )
     with tempfile.TemporaryDirectory(prefix="sacd_lufs_") as tmp:
         tmp_dsf = os.path.join(tmp, "scan.dsf")
         _produce_dsf_from_frames(frames, is_dst, area.channels, area.sample_rate, tmp_dsf, b"")
-        return scan_audio_loudness(tmp_dsf, af_prefix=af_prefix, ffmpeg_path=ffmpeg)
+        return scan_audio_loudness(tmp_dsf, af_prefix=af_prefix, ffmpeg_path=ffmpeg, include_dr=include_dr)
 
 
 def scan_sacd_area_loudness(
@@ -719,6 +733,8 @@ def scan_sacd_area_loudness(
     phase_invert: bool = False,
     channel_map: str = "default",
     workers: int = 0,
+    deemphasis: bool = False,
+    include_dr: bool = True,
 ) -> Tuple[List[LoudnessInfo], float, float]:
     """Scan LUFS / True Peak / DR14 across multiple tracks (multi-core) and compute Album ReplayGain."""
     total = len(tracks)
@@ -737,6 +753,8 @@ def scan_sacd_area_loudness(
             dc_block=dc_block,
             phase_invert=phase_invert,
             channel_map=channel_map,
+            deemphasis=deemphasis,
+            include_dr=include_dr,
         )
 
     if eff_workers > 1 and total > 1:
@@ -776,11 +794,14 @@ def extract_sacd_track(
     dc_block: bool = False,
     phase_invert: bool = False,
     channel_map: str = "default",
+    target_lufs: Optional[float] = None,
+    lufs_mode: str = "album",
+    deemphasis: bool = False,
 ) -> str:
     """
     Extract a single track from an SACD ISO.
     fmt: 'dsf', 'dff', 'wv', 'flac', 'wav', 'wav32f', 'dxd', 'alac', or 'aiff'
-    limiter_mode: 'off', 'limiter' (-0.1 dBFS ceiling), or 'auto_safe' (headroom-clamped gain)
+    limiter_mode: 'off', 'limiter' (-0.1 dBFS ceiling), 'soft_clip' (tanh -0.1 dB), or 'auto_safe'
     Returns the output file path.
     """
     fmt = fmt.lower()
@@ -869,7 +890,25 @@ def extract_sacd_track(
 
             eff_gain_db = pcm_gain_db
             lim_mode = (limiter_mode or "off").lower()
-            if lim_mode == "auto_safe" and eff_gain_db > 0:
+            if target_lufs is not None:
+                lufs_prefix = _build_pcm_af_filter(
+                    0.0,
+                    pcm_lpf_hz,
+                    "off",
+                    downmix_mode=downmix_mode,
+                    channels=area.channels,
+                    dc_block=dc_block,
+                    phase_invert=phase_invert,
+                    channel_map=channel_map,
+                    deemphasis=deemphasis,
+                )
+                li = scan_audio_loudness(tmp_dsf, af_prefix=lufs_prefix, ffmpeg_path=ffmpeg, include_dr=False)
+                eff_gain_db = compute_target_lufs_gain_db(li.integrated_lufs, float(target_lufs))
+                if lim_mode == "auto_safe" and eff_gain_db > 0:
+                    safe_headroom = max(0.0, round(-0.1 - li.true_peak_dbfs, 2))
+                    eff_gain_db = min(eff_gain_db, safe_headroom)
+                    lim_mode = "off"
+            elif lim_mode == "auto_safe" and eff_gain_db > 0:
                 lpf_prefix = _build_pcm_af_filter(
                     0.0,
                     pcm_lpf_hz,
@@ -879,8 +918,9 @@ def extract_sacd_track(
                     dc_block=dc_block,
                     phase_invert=phase_invert,
                     channel_map=channel_map,
+                    deemphasis=deemphasis,
                 )
-                li = scan_audio_loudness(tmp_dsf, af_prefix=lpf_prefix, ffmpeg_path=ffmpeg)
+                li = scan_audio_loudness(tmp_dsf, af_prefix=lpf_prefix, ffmpeg_path=ffmpeg, include_dr=False)
                 safe_headroom = max(0.0, round(-0.1 - li.true_peak_dbfs, 2))
                 eff_gain_db = min(eff_gain_db, safe_headroom)
                 lim_mode = "off"
@@ -917,6 +957,7 @@ def extract_sacd_track(
                 dc_block=dc_block,
                 phase_invert=phase_invert,
                 channel_map=channel_map,
+                deemphasis=deemphasis,
             )
             if af_chain:
                 cmd += ["-af", af_chain]
@@ -980,6 +1021,9 @@ def _extract_single_file_album(
     dc_block: bool = False,
     phase_invert: bool = False,
     channel_map: str = "default",
+    target_lufs: Optional[float] = None,
+    lufs_mode: str = "album",
+    deemphasis: bool = False,
 ) -> List[str]:
     os.makedirs(output_dir, exist_ok=True)
     album_stem = _safe_filename(disc.album_title or "SACD Album")
@@ -1073,7 +1117,24 @@ def _extract_single_file_album(
 
             eff_gain = pcm_gain_db
             lim_mode = (limiter_mode or "off").lower()
-            if lim_mode == "auto_safe" and eff_gain > 0:
+            if target_lufs is not None:
+                lufs_prefix = _build_pcm_af_filter(
+                    0.0,
+                    pcm_lpf_hz,
+                    "off",
+                    downmix_mode=downmix_mode,
+                    channels=area.channels,
+                    dc_block=dc_block,
+                    phase_invert=phase_invert,
+                    channel_map=channel_map,
+                    deemphasis=deemphasis,
+                )
+                li = scan_audio_loudness(tmp_dsf, af_prefix=lufs_prefix, ffmpeg_path=ffmpeg, include_dr=False)
+                eff_gain = compute_target_lufs_gain_db(li.integrated_lufs, float(target_lufs))
+                if lim_mode == "auto_safe" and eff_gain > 0:
+                    eff_gain = min(eff_gain, max(0.0, round(-0.1 - li.true_peak_dbfs, 2)))
+                    lim_mode = "off"
+            elif lim_mode == "auto_safe" and eff_gain > 0:
                 lpf_prefix = _build_pcm_af_filter(
                     0.0,
                     pcm_lpf_hz,
@@ -1083,8 +1144,9 @@ def _extract_single_file_album(
                     dc_block=dc_block,
                     phase_invert=phase_invert,
                     channel_map=channel_map,
+                    deemphasis=deemphasis,
                 )
-                li = scan_audio_loudness(tmp_dsf, af_prefix=lpf_prefix, ffmpeg_path=ffmpeg)
+                li = scan_audio_loudness(tmp_dsf, af_prefix=lpf_prefix, ffmpeg_path=ffmpeg, include_dr=False)
                 eff_gain = min(eff_gain, max(0.0, round(-0.1 - li.true_peak_dbfs, 2)))
                 lim_mode = "off"
 
@@ -1107,6 +1169,7 @@ def _extract_single_file_album(
                 dc_block=dc_block,
                 phase_invert=phase_invert,
                 channel_map=channel_map,
+                deemphasis=deemphasis,
             )
             if af_chain:
                 cmd += ["-af", af_chain]
@@ -1210,10 +1273,14 @@ def extract_sacd_tracks(
     phase_invert: bool = False,
     channel_map: str = "default",
     workers: int = 0,
+    target_lufs: Optional[float] = None,
+    lufs_mode: str = "album",
+    deemphasis: bool = False,
 ) -> List[str]:
     """
     Extract multiple tracks with optional cover art embedding, dynamic naming templates,
-    CUE sheet generation, PCM gain/LPF/limiter, BS.775 downmix/DSP, DXD/wav32f/ALAC/AIFF,
+    CUE sheet generation, PCM gain/LPF/limiter/soft-clipper, IEC 60908 de-emphasis,
+    Target LUFS normalization, BS.775 downmix/DSP, DXD/wav32f/ALAC/AIFF,
     ReplayGain + DR14 tagging, embedded FLAC CUE, single-file gapless album output, and multi-core parallelism.
     """
     os.makedirs(output_dir, exist_ok=True)
@@ -1241,12 +1308,42 @@ def extract_sacd_tracks(
             dc_block=dc_block,
             phase_invert=phase_invert,
             channel_map=channel_map,
+            target_lufs=target_lufs,
+            lufs_mode=lufs_mode,
+            deemphasis=deemphasis,
         )
 
     out_files: List[str] = []
     cue_entries = []
     total = len(tracks)
     eff_workers = 1 if workers == 1 else get_parallel_workers(workers)
+
+    eff_pcm_gain_db = pcm_gain_db
+    eff_limiter_mode = limiter_mode
+    eff_target_lufs = target_lufs
+    if target_lufs is not None and fmt in _PCM_FMTS and (lufs_mode or "album").strip().lower() == "album" and tracks:
+        stats, _ag, _ap = scan_sacd_area_loudness(
+            disc,
+            area,
+            tracks,
+            pcm_lpf_hz=pcm_lpf_hz,
+            progress_cb=progress_cb,
+            cancel_event=cancel_event,
+            downmix_mode=downmix_mode,
+            dc_block=dc_block,
+            phase_invert=phase_invert,
+            channel_map=channel_map,
+            deemphasis=deemphasis,
+            workers=eff_workers,
+            include_dr=False,
+        )
+        alb_lufs = compute_album_lufs(stats)
+        eff_pcm_gain_db = compute_target_lufs_gain_db(alb_lufs, float(target_lufs))
+        if (limiter_mode or "off").lower() == "auto_safe" and eff_pcm_gain_db > 0:
+            max_tp = max((s.true_peak_dbfs for s in stats), default=-120.0)
+            eff_pcm_gain_db = min(eff_pcm_gain_db, max(0.0, round(-0.1 - max_tp, 2)))
+            eff_limiter_mode = "off"
+        eff_target_lufs = None
 
     def _extract_one(trk: SacdTrackInfo) -> str:
         if cancel_event is not None and cancel_event.is_set():
@@ -1259,15 +1356,18 @@ def extract_sacd_tracks(
             fmt=fmt,
             pcm_rate=pcm_rate,
             cover_path=resolved_cover,
-            pcm_gain_db=pcm_gain_db,
+            pcm_gain_db=eff_pcm_gain_db,
             pcm_lpf_hz=pcm_lpf_hz,
-            limiter_mode=limiter_mode,
+            limiter_mode=eff_limiter_mode,
             filename_template=filename_template,
             embed_cue=embed_cue,
             downmix_mode=downmix_mode,
             dc_block=dc_block,
             phase_invert=phase_invert,
             channel_map=channel_map,
+            target_lufs=eff_target_lufs,
+            lufs_mode=lufs_mode,
+            deemphasis=deemphasis,
         )
 
     if eff_workers > 1 and total > 1:

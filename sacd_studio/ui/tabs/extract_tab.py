@@ -42,11 +42,13 @@ from sacd_studio.ui.theme import (
     DOWNMIX_GUI_MAP,
     EXPERT_EXT_FMTS,
     EXT_FMT_MAP,
+    LUFS_MODE_GUI_MAP,
     PCM_EXT_LABELS,
     PCM_GAIN_MAP,
     PCM_LIMITER_MAP,
     PCM_LPF_MAP,
     PCM_RATE_MAP,
+    TARGET_LUFS_GUI_MAP,
     TEXT_DANGER,
     TEXT_MAIN,
     TEXT_MUTED,
@@ -291,31 +293,56 @@ class ExtractTabMixin:
 
         self.ext_dsp_row = ctk.CTkFrame(out_card, fg_color="transparent")
         self.ext_dsp_row.grid(row=4, column=0, sticky="ew", padx=16, pady=(0, 8))
-        ctk.CTkLabel(self.ext_dsp_row, text="Mastering DSP", width=96, anchor="w", font=ctk.CTkFont(family="Segoe UI", size=12), text_color=TEXT_MUTED).pack(side="left")
+
+        dsp_r1 = ctk.CTkFrame(self.ext_dsp_row, fg_color="transparent")
+        dsp_r1.pack(fill="x")
+        ctk.CTkLabel(dsp_r1, text="Mastering DSP", width=96, anchor="w", font=ctk.CTkFont(family="Segoe UI", size=12), text_color=TEXT_MUTED).pack(side="left")
         self.opt_ext_downmix = ctk.CTkOptionMenu(
-            self.ext_dsp_row, values=list(DOWNMIX_GUI_MAP.keys()), variable=self.var_ext_downmix,
+            dsp_r1, values=list(DOWNMIX_GUI_MAP.keys()), variable=self.var_ext_downmix,
             width=152, height=26, corner_radius=6, fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
         )
         self.opt_ext_downmix.configure(state="disabled")
         self.opt_ext_downmix.pack(side="left", padx=(0, 10))
         self.chk_ext_dc = ctk.CTkCheckBox(
-            self.ext_dsp_row, text="DC Block", variable=self.var_ext_dc_block, width=82,
+            dsp_r1, text="DC Block", variable=self.var_ext_dc_block, width=82,
             font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_MUTED, fg_color=ACCENT, hover_color=ACCENT_HOVER,
         )
         self.chk_ext_dc.configure(state="disabled")
         self.chk_ext_dc.pack(side="left", padx=(0, 8))
         self.chk_ext_phase = ctk.CTkCheckBox(
-            self.ext_dsp_row, text="Invert Ø", variable=self.var_ext_phase_invert, width=78,
+            dsp_r1, text="Invert Ø", variable=self.var_ext_phase_invert, width=78,
             font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_MUTED, fg_color=ACCENT, hover_color=ACCENT_HOVER,
         )
         self.chk_ext_phase.configure(state="disabled")
         self.chk_ext_phase.pack(side="left", padx=(0, 8))
         self.opt_ext_chmap = ctk.CTkOptionMenu(
-            self.ext_dsp_row, values=list(CH_MAP_GUI_MAP.keys()), variable=self.var_ext_ch_map,
+            dsp_r1, values=list(CH_MAP_GUI_MAP.keys()), variable=self.var_ext_ch_map,
             width=136, height=26, corner_radius=6, fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
         )
         self.opt_ext_chmap.configure(state="disabled")
         self.opt_ext_chmap.pack(side="left")
+
+        dsp_r2 = ctk.CTkFrame(self.ext_dsp_row, fg_color="transparent")
+        dsp_r2.pack(fill="x", pady=(4, 0))
+        ctk.CTkLabel(dsp_r2, text="Loudness / CD", width=96, anchor="w", font=ctk.CTkFont(family="Segoe UI", size=12), text_color=TEXT_MUTED).pack(side="left")
+        self.opt_ext_target_lufs = ctk.CTkOptionMenu(
+            dsp_r2, values=list(TARGET_LUFS_GUI_MAP.keys()), variable=self.var_ext_target_lufs,
+            width=126, height=26, corner_radius=6, fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
+        )
+        self.opt_ext_target_lufs.configure(state="disabled")
+        self.opt_ext_target_lufs.pack(side="left", padx=(0, 8))
+        self.opt_ext_lufs_mode = ctk.CTkOptionMenu(
+            dsp_r2, values=list(LUFS_MODE_GUI_MAP.keys()), variable=self.var_ext_lufs_mode,
+            width=112, height=26, corner_radius=6, fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
+        )
+        self.opt_ext_lufs_mode.configure(state="disabled")
+        self.opt_ext_lufs_mode.pack(side="left", padx=(0, 12))
+        self.chk_ext_deemph = ctk.CTkCheckBox(
+            dsp_r2, text="IEC De-Emphasis", variable=self.var_ext_deemph, width=128,
+            font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_MUTED, fg_color=ACCENT, hover_color=ACCENT_HOVER,
+        )
+        self.chk_ext_deemph.configure(state="disabled")
+        self.chk_ext_deemph.pack(side="left")
 
         row3 = ctk.CTkFrame(out_card, fg_color="transparent")
         row3.grid(row=5, column=0, sticky="ew", padx=16, pady=(2, 6))
@@ -461,6 +488,9 @@ class ExtractTabMixin:
         self.chk_ext_dc.configure(state=st_pcm)
         self.chk_ext_phase.configure(state=st_pcm)
         self.opt_ext_chmap.configure(state=st_pcm)
+        self.opt_ext_target_lufs.configure(state=st_pcm)
+        self.opt_ext_lufs_mode.configure(state=st_pcm)
+        self.chk_ext_deemph.configure(state=st_pcm)
         self.sw_ext_embed_cue.configure(state="normal" if is_flac else "disabled")
         self.sw_ext_rg.configure(state="normal" if supports_rg else "disabled")
 
@@ -475,6 +505,7 @@ class ExtractTabMixin:
         idx = int(sel[0]) if sel else 0
         idx = max(0, min(idx, len(area.tracks) - 1))
         trk = area.tracks[idx]
+        self._audition_playing_key = self._selected_audition_key()
         self.audition_player.play_iso_track_ab(
             self.ext_disc,
             area,
@@ -631,6 +662,9 @@ class ExtractTabMixin:
         dc_block = bool(self.var_ext_dc_block.get())
         phase_invert = bool(self.var_ext_phase_invert.get())
         channel_map = CH_MAP_GUI_MAP.get(self.var_ext_ch_map.get(), "default")
+        target_lufs = TARGET_LUFS_GUI_MAP.get(self.var_ext_target_lufs.get(), None)
+        lufs_mode = LUFS_MODE_GUI_MAP.get(self.var_ext_lufs_mode.get(), "album")
+        deemphasis = bool(self.var_ext_deemph.get())
         workers = self._workers()
         disc = self.ext_disc
 
@@ -670,6 +704,9 @@ class ExtractTabMixin:
                     phase_invert=phase_invert,
                     channel_map=channel_map,
                     workers=workers,
+                    target_lufs=target_lufs,
+                    lufs_mode=lufs_mode,
+                    deemphasis=deemphasis,
                 )
                 self.after(0, lambda: self._on_extract_done(out_dir, len(files), fmt, None))
             except Exception as exc:

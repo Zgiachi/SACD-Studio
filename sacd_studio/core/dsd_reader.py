@@ -18,6 +18,14 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 
 from sacd_studio.core.cue_utils import parse_cue_sheet
+from sacd_studio.dsp.loudness import scan_audio_loudness
+from sacd_studio.dsp.mastering import (
+    apply_gain_db,
+    apply_pre_sdm_limiter,
+    compute_target_lufs_gain_db,
+    deemphasis_ffmpeg_filter,
+    should_apply_hdcd,
+)
 from sacd_studio.dsp.sdm_native import _Sdm5State, _SdmStateEx, load_sdm_details
 from sacd_studio.services.tools_manager import find_sdm_library, find_tool_binary, get_parallel_workers
 
@@ -198,6 +206,7 @@ class DsdTrack:
     iso_start_lsn: int = 0
     iso_length_lsn: int = 0
     iso_is_dst: bool = False
+    pre_emphasis: bool = False
 
     @property
     def duration_seconds(self) -> float:
@@ -798,6 +807,14 @@ def _probe_pcm(path: str) -> DsdTrack:
             raw_tags[k.lower()] = str(v).strip()
 
     fallback_title = os.path.splitext(os.path.basename(path))[0]
+    pre_emp_val = (
+        raw_tags.get("pre_emphasis")
+        or raw_tags.get("preemphasis")
+        or raw_tags.get("emphasis")
+        or raw_tags.get("flags")
+        or ""
+    ).lower()
+    pre_emph = any(tok in pre_emp_val for tok in ("1", "true", "yes", "pre", "50/15"))
     return DsdTrack(
         title=raw_tags.get("title") or fallback_title,
         channels=channels,
@@ -814,6 +831,7 @@ def _probe_pcm(path: str) -> DsdTrack:
         year=_parse_year(raw_tags.get("date") or raw_tags.get("year", "")),
         genre=raw_tags.get("genre", ""),
         source_path=path,
+        pre_emphasis=pre_emph,
     )
 
 
@@ -827,8 +845,12 @@ def load_pcm_float32(
     dc_block: bool = False,
     phase_invert: bool = False,
     channel_map: str = "default",
+    hdcd_mode: str = "off",
+    deemphasis: bool = False,
+    gain_db: float = 0.0,
+    pre_sdm_limiter: str = "off",
 ) -> np.ndarray:
-    """Decode any audio file (.flac/.wav/.aiff/.m4a/high-DSD) to 352.8 kHz float32 `(N, ch)`."""
+    """Decode any audio file (.flac/.wav/.aiff/.m4a/high-DSD) to 352.8 kHz float32 `(N, ch)` with mastering DSP."""
     ffmpeg = _find_ffmpeg_tool("ffmpeg")
     preset_key = (dsd_preset or "balanced").strip().lower()
     preset = DSD_PRESETS.get(preset_key, DSD_PRESETS["balanced"])
@@ -842,12 +864,16 @@ def load_pcm_float32(
     cmd += ["-i", path]
 
     af_steps: List[str] = []
+    if should_apply_hdcd(path, hdcd_mode, ffmpeg_path=ffmpeg):
+        af_steps.append("hdcd=disable_autoconvert=0")
     if dc_block:
         af_steps.append("highpass=f=4:p=1")
     if _ffmpeg_has_soxr(ffmpeg):
         af_steps.append(f"aresample=resampler=soxr:precision={preset['soxr_prec']}:osr=352800")
     else:
         af_steps.append(f"aresample=filter_size={preset['aresample_taps']}:phase_shift=10:cutoff=0.95:osr=352800")
+    if deemphasis:
+        af_steps.append(deemphasis_ffmpeg_filter(352800.0))
 
     cmd += ["-af", ",".join(af_steps), "-ac", str(channels), "-ar", "352800", "-f", "f32le", "pipe:1"]
 
@@ -888,6 +914,12 @@ def load_pcm_float32(
 
     if phase_invert:
         arr = -arr
+
+    if gain_db and abs(float(gain_db)) > 1e-6:
+        arr = apply_gain_db(arr, float(gain_db))
+
+    if pre_sdm_limiter and (pre_sdm_limiter or "off").strip().lower() != "off":
+        arr = apply_pre_sdm_limiter(arr, mode=pre_sdm_limiter, sample_rate=352800)
 
     return arr
 
@@ -1047,6 +1079,39 @@ def modulate_pcm_to_dsd(
     return channel_data, sdm_states
 
 
+def _measure_file_lufs(
+    path: str,
+    is_dsd: bool = False,
+    hdcd_mode: str = "off",
+    dc_block: bool = False,
+    deemphasis: bool = False,
+    start_sec: float = 0.0,
+    end_sec: Optional[float] = None,
+) -> float:
+    """Measure integrated EBU R128 loudness (LUFS) with active pre-gain filters applied."""
+    ffmpeg = _find_ffmpeg_tool("ffmpeg")
+    steps: List[str] = []
+    if not is_dsd and should_apply_hdcd(path, hdcd_mode, ffmpeg_path=ffmpeg):
+        steps.append("hdcd=disable_autoconvert=0")
+    if dc_block:
+        steps.append("highpass=f=4:p=1")
+    if is_dsd:
+        steps.append("lowpass=f=30000:p=2")
+    if deemphasis:
+        steps.append("aresample=osr=352800")
+        steps.append(deemphasis_ffmpeg_filter(352800.0))
+    af_prefix = ",".join(steps) if steps else None
+    li = scan_audio_loudness(
+        path,
+        af_prefix=af_prefix,
+        ffmpeg_path=ffmpeg,
+        include_dr=False,
+        start_sec=start_sec,
+        end_sec=end_sec,
+    )
+    return li.integrated_lufs
+
+
 def _read_pcm(
     path: str,
     start_sec: float = 0.0,
@@ -1061,9 +1126,29 @@ def _read_pcm(
     phase_invert: bool = False,
     channel_map: str = "default",
     workers: int = 0,
+    pre_sdm_limiter: str = "off",
+    hdcd_mode: str = "off",
+    deemphasis_mode: str = "off",
+    gain_db: float = 0.0,
+    target_lufs: Optional[float] = None,
 ) -> DsdTrack:
     """Decode .flac / .wav / .aiff / .m4a to 352.8 kHz float32 via ffmpeg and modulate to DSD64."""
     probed = _probe_pcm(path)
+    de_m = (deemphasis_mode or "off").strip().lower()
+    deemphasis_active = (de_m == "force") or (de_m == "auto" and bool(probed.pre_emphasis))
+    eff_gain_db = float(gain_db or 0.0)
+    if target_lufs is not None and abs(eff_gain_db) < 1e-6:
+        meas_lufs = _measure_file_lufs(
+            path,
+            is_dsd=False,
+            hdcd_mode=hdcd_mode,
+            dc_block=dc_block,
+            deemphasis=deemphasis_active,
+            start_sec=start_sec,
+            end_sec=end_sec,
+        )
+        eff_gain_db = compute_target_lufs_gain_db(meas_lufs, float(target_lufs))
+
     samples = load_pcm_float32(
         path,
         probed.channels,
@@ -1074,6 +1159,10 @@ def _read_pcm(
         dc_block=dc_block,
         phase_invert=phase_invert,
         channel_map=channel_map,
+        hdcd_mode=hdcd_mode,
+        deemphasis=deemphasis_active,
+        gain_db=eff_gain_db,
+        pre_sdm_limiter=pre_sdm_limiter,
     )
     channel_data, _ = modulate_pcm_to_dsd(
         samples,
@@ -1104,8 +1193,17 @@ def _downsample_high_dsd_to_dsd64(
     phase_invert: bool = False,
     channel_map: str = "default",
     workers: int = 0,
+    pre_sdm_limiter: str = "off",
+    hdcd_mode: str = "off",
+    deemphasis_mode: str = "off",
+    gain_db: float = 0.0,
+    target_lufs: Optional[float] = None,
 ) -> DsdTrack:
-    """Downsample DSD128/256/512 (.dsf/.dff/.wv) to DSD64 via FFmpeg DXD (352.8 kHz) + selectable SDM."""
+    """Downsample/DSP-process DSD (.dsf/.dff/.wv) to DSD64 via 352.8 kHz float32 + selectable SDM."""
+    de_m = (deemphasis_mode or "off").strip().lower()
+    deemphasis_active = (de_m == "force") or (de_m == "auto" and bool(probed.pre_emphasis))
+    eff_gain_db = float(gain_db or 0.0)
+
     ext = os.path.splitext(path)[1].lower()
     if ext == ".wv":
         wvunpack = _find_wvunpack()
@@ -1115,6 +1213,17 @@ def _downsample_high_dsd_to_dsd64(
             res = subprocess.run([wvunpack, "--dsf", "-y", "-q", path, "-o", tmp_dsf], capture_output=True, text=True, creationflags=creation_flags)
             if res.returncode != 0 or not os.path.isfile(tmp_dsf):
                 raise RuntimeError(f"Failed to unpack high-rate WavPack DSD: {(res.stderr or res.stdout).strip()}")
+            if target_lufs is not None and abs(eff_gain_db) < 1e-6:
+                meas_lufs = _measure_file_lufs(
+                    tmp_dsf,
+                    is_dsd=True,
+                    hdcd_mode="off",
+                    dc_block=dc_block,
+                    deemphasis=deemphasis_active,
+                    start_sec=start_sec,
+                    end_sec=end_sec,
+                )
+                eff_gain_db = compute_target_lufs_gain_db(meas_lufs, float(target_lufs))
             samples = load_pcm_float32(
                 tmp_dsf,
                 probed.channels,
@@ -1125,8 +1234,23 @@ def _downsample_high_dsd_to_dsd64(
                 dc_block=dc_block,
                 phase_invert=phase_invert,
                 channel_map=channel_map,
+                hdcd_mode="off",
+                deemphasis=deemphasis_active,
+                gain_db=eff_gain_db,
+                pre_sdm_limiter=pre_sdm_limiter,
             )
     else:
+        if target_lufs is not None and abs(eff_gain_db) < 1e-6:
+            meas_lufs = _measure_file_lufs(
+                path,
+                is_dsd=True,
+                hdcd_mode="off",
+                dc_block=dc_block,
+                deemphasis=deemphasis_active,
+                start_sec=start_sec,
+                end_sec=end_sec,
+            )
+            eff_gain_db = compute_target_lufs_gain_db(meas_lufs, float(target_lufs))
         samples = load_pcm_float32(
             path,
             probed.channels,
@@ -1137,6 +1261,10 @@ def _downsample_high_dsd_to_dsd64(
             dc_block=dc_block,
             phase_invert=phase_invert,
             channel_map=channel_map,
+            hdcd_mode=hdcd_mode,
+            deemphasis=deemphasis_active,
+            gain_db=eff_gain_db,
+            pre_sdm_limiter=pre_sdm_limiter,
         )
 
     channel_data, _ = modulate_pcm_to_dsd(
@@ -1166,6 +1294,7 @@ def _downsample_high_dsd_to_dsd64(
         start_sec=start_sec,
         end_sec=end_sec,
         pregap_sec=probed.pregap_sec,
+        pre_emphasis=probed.pre_emphasis,
     )
 
 
@@ -1206,6 +1335,7 @@ def probe_cue_tracks(cue_path: str) -> List[DsdTrack]:
                 start_sec=sp.start_sec,
                 end_sec=sp.end_sec,
                 pregap_sec=sp.pregap_sec,
+                pre_emphasis=bool(sp.pre_emphasis or base.pre_emphasis),
             )
         )
     return tracks
@@ -1278,6 +1408,11 @@ def load_dsd_track(
     phase_invert: bool = False,
     channel_map: str = "default",
     workers: int = 0,
+    pre_sdm_limiter: str = "off",
+    hdcd_mode: str = "off",
+    deemphasis_mode: str = "off",
+    gain_db: float = 0.0,
+    target_lufs: Optional[float] = None,
 ) -> DsdTrack:
     ext = os.path.splitext(path)[1].lower()
     if ext in (".flac", ".wav", ".aiff", ".aif", ".m4a"):
@@ -1294,13 +1429,31 @@ def load_dsd_track(
             phase_invert=phase_invert,
             channel_map=channel_map,
             workers=workers,
+            pre_sdm_limiter=pre_sdm_limiter,
+            hdcd_mode=hdcd_mode,
+            deemphasis_mode=deemphasis_mode,
+            gain_db=gain_db,
+            target_lufs=target_lufs,
         )
         trk.source_path = path
         return trk
 
-    # Check if high-rate DSD (DSD128/256/512) -> automatically downsample to DSD64 via selectable SDM & preset
+    # Check if high-rate DSD (DSD128/256/512) or Mastering DSP requires 352.8 kHz + SDM path
     probed = probe_dsd_track(path)
-    if probed.sample_rate > 2822400 or downmix_stereo or dc_block or phase_invert or channel_map != "default":
+    de_m = (deemphasis_mode or "off").strip().lower()
+    deemph_req = (de_m == "force") or (de_m == "auto" and bool(probed.pre_emphasis))
+    needs_dsd_dsp = bool(
+        probed.sample_rate > 2822400
+        or downmix_stereo
+        or dc_block
+        or phase_invert
+        or (channel_map or "default") != "default"
+        or ((pre_sdm_limiter or "off").strip().lower() != "off")
+        or deemph_req
+        or abs(float(gain_db or 0.0)) > 1e-6
+        or target_lufs is not None
+    )
+    if needs_dsd_dsp:
         return _downsample_high_dsd_to_dsd64(
             path,
             probed,
@@ -1315,6 +1468,11 @@ def load_dsd_track(
             phase_invert=phase_invert,
             channel_map=channel_map,
             workers=workers,
+            pre_sdm_limiter=pre_sdm_limiter,
+            hdcd_mode=hdcd_mode,
+            deemphasis_mode=deemphasis_mode,
+            gain_db=gain_db,
+            target_lufs=target_lufs,
         )
 
     if ext == ".dsf":
@@ -1393,6 +1551,14 @@ def transcode_high_dsd_to_file(
     dsd_preset: str = "archival",
     custom_profile: Optional[dict] = None,
     workers: int = 0,
+    dc_block: bool = False,
+    phase_invert: bool = False,
+    channel_map: str = "default",
+    pre_sdm_limiter: str = "off",
+    hdcd_mode: str = "off",
+    deemphasis_mode: str = "off",
+    gain_db: float = 0.0,
+    target_lufs: Optional[float] = None,
 ) -> str:
     """Directly transcode DSD128/256/512 (or PCM) into DSD64 `.dsf` or `.wv` without ISO authoring."""
     fmt_clean = fmt.strip().lower()
@@ -1404,7 +1570,15 @@ def transcode_high_dsd_to_file(
         sdm_dither=sdm_dither,
         dsd_preset=dsd_preset,
         custom_profile=custom_profile,
+        dc_block=dc_block,
+        phase_invert=phase_invert,
+        channel_map=channel_map,
         workers=workers,
+        pre_sdm_limiter=pre_sdm_limiter,
+        hdcd_mode=hdcd_mode,
+        deemphasis_mode=deemphasis_mode,
+        gain_db=gain_db,
+        target_lufs=target_lufs,
     )
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     if fmt_clean == "dsf":

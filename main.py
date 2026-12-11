@@ -100,11 +100,14 @@ def _run_extract(argv):
     parser.add_argument("--rate", type=int, default=88200, help="PCM sample rate (default: 88200; DXD uses 352800)")
     parser.add_argument("--gain", type=float, choices=[0, 3, 6], default=0, help="PCM gain boost in dB (+0/+3/+6)")
     parser.add_argument("--lpf", type=int, choices=[0, 24000, 30000, 40000], default=0, help="Ultrasonic LPF cutoff in Hz")
-    parser.add_argument("--limiter", choices=["off", "limiter", "auto_safe"], default="off", help="True-peak clip protection")
+    parser.add_argument("--limiter", choices=["off", "limiter", "soft_clip", "auto_safe"], default="off", help="True-peak clip protection")
     parser.add_argument("--downmix", choices=["off", "bs775"], default="off", help="ITU-R BS.775 5.1/5.0/4.0 -> 2.0 downmix")
     parser.add_argument("--dc-block", action="store_true", help="Apply 4 Hz high-pass DC offset blocker")
     parser.add_argument("--phase-invert", action="store_true", help="Invert waveform polarity by 180 degrees")
     parser.add_argument("--channel-map", choices=["default", "swap_lr", "itu_to_smpte"], default="default", help="Channel remap preset")
+    parser.add_argument("--target-lufs", type=float, default=None, help="Normalize extracted PCM to target integrated LUFS (e.g. -18.0)")
+    parser.add_argument("--lufs-mode", choices=["album", "track"], default="album", help="LUFS normalization scope (album preserves dynamics)")
+    parser.add_argument("--deemphasis", action="store_true", help="Apply IEC 60908 50/15us de-emphasis to PCM output")
     parser.add_argument("--template", default=DEFAULT_FILENAME_TEMPLATE, help="Dynamic output filename/subfolder template")
     parser.add_argument("--replaygain", action="store_true", help="Write ReplayGain 2.0 + DYNAMIC_RANGE tags (.flac/.wv)")
     parser.add_argument("--cue", action="store_true", help="Generate a .cue sheet in the output directory")
@@ -148,6 +151,9 @@ def _run_extract(argv):
         phase_invert=args.phase_invert,
         channel_map=args.channel_map,
         workers=args.workers,
+        target_lufs=args.target_lufs,
+        lufs_mode=args.lufs_mode,
+        deemphasis=args.deemphasis,
     )
     print("Done.")
 
@@ -270,6 +276,13 @@ def _run_transcode(argv):
     parser.add_argument("--sdm-dither", choices=["tpdf", "rpdf", "shaped", "none"], default="tpdf", help="SDM dither mode")
     parser.add_argument("--dsd-preset", choices=["fast", "balanced", "archival"], default="archival", help="Downsampling precision preset")
     parser.add_argument("--custom-sdm", default=None, help="Path to custom SDM JSON coefficients profile")
+    parser.add_argument("--dc-block", action="store_true", help="Apply 4 Hz high-pass DC offset blocker")
+    parser.add_argument("--phase-invert", action="store_true", help="Invert polarity by 180 degrees")
+    parser.add_argument("--channel-map", choices=["default", "swap_lr", "itu_to_smpte"], default="default", help="Channel remap preset")
+    parser.add_argument("--pre-sdm-limiter", choices=["off", "soft_clip", "limiter", "sacd_safe"], default="off", help="Pre-SDM peak limiter/soft-clipper")
+    parser.add_argument("--hdcd", choices=["off", "auto", "force"], default="off", help="HDCD 16-bit decode mode")
+    parser.add_argument("--deemphasis", choices=["off", "auto", "force"], default="off", help="IEC 60908 50/15us de-emphasis mode")
+    parser.add_argument("--target-lufs", type=float, default=None, help="Target integrated LUFS normalization (e.g. -18.0)")
     parser.add_argument("--workers", type=int, default=0, help="Parallel worker count (0 = Auto Multi-Core)")
     args = parser.parse_args(argv)
 
@@ -287,6 +300,13 @@ def _run_transcode(argv):
         dsd_preset=args.dsd_preset,
         custom_profile=custom_profile,
         workers=args.workers,
+        dc_block=args.dc_block,
+        phase_invert=args.phase_invert,
+        channel_map=args.channel_map,
+        pre_sdm_limiter=args.pre_sdm_limiter,
+        hdcd_mode=args.hdcd,
+        deemphasis_mode=args.deemphasis,
+        target_lufs=args.target_lufs,
     )
     sz_mb = os.path.getsize(out_path) / (1024 * 1024)
     print(f"Done: {out_path} ({sz_mb:.2f} MB)")
@@ -455,6 +475,11 @@ def _run_build(argv):
     parser.add_argument("--dc-block", action="store_true", help="Apply 4 Hz DC offset blocker during PCM conversion")
     parser.add_argument("--phase-invert", action="store_true", help="Invert PCM polarity by 180 degrees during conversion")
     parser.add_argument("--channel-map", choices=["default", "swap_lr", "itu_to_smpte"], default="default", help="Channel remap preset")
+    parser.add_argument("--pre-sdm-limiter", choices=["off", "soft_clip", "limiter", "sacd_safe"], default="off", help="Pre-SDM peak limiter/soft-clipper")
+    parser.add_argument("--hdcd", choices=["off", "auto", "force"], default="off", help="HDCD 16-bit decode mode")
+    parser.add_argument("--deemphasis", choices=["off", "auto", "force"], default="off", help="IEC 60908 50/15us de-emphasis mode")
+    parser.add_argument("--target-lufs", type=float, default=None, help="Target integrated LUFS normalization (e.g. -18.0)")
+    parser.add_argument("--lufs-mode", choices=["album", "track"], default="album", help="LUFS normalization scope (album preserves dynamics)")
     parser.add_argument("--no-gapless", dest="gapless", action="store_false", default=True, help="Disable gapless frame/SDM continuity")
     parser.add_argument("--crossfade", type=float, default=0.0, help="Equal-power PCM crossfade duration in seconds")
     parser.add_argument("--workers", type=int, default=0, help="Parallel worker count (0 = Auto Multi-Core)")
@@ -510,6 +535,11 @@ def _run_build(argv):
         phase_invert=args.phase_invert,
         channel_map=args.channel_map,
         workers=args.workers,
+        pre_sdm_limiter=args.pre_sdm_limiter,
+        hdcd_mode=args.hdcd,
+        deemphasis_mode=args.deemphasis,
+        target_lufs=args.target_lufs,
+        lufs_mode=args.lufs_mode,
     )
     print("Done.")
 

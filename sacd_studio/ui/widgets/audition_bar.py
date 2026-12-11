@@ -158,6 +158,35 @@ class AuditionBarMixin:
         new_mode = self.audition_player.toggle_ab_mode()
         self.var_ab_label.set("A/B: Master" if new_mode == "mastered" else "A/B: Raw")
 
+    def _selected_audition_key(self):
+        if self.current_view == "inspect":
+            if not self.insp_disc or not self.insp_disc.areas:
+                return None
+            area = self.insp_disc.areas[self.insp_area_idx]
+            if not area.tracks:
+                return None
+            sel = self.insp_tree.selection()
+            idx = max(0, min(int(sel[0]) if sel and str(sel[0]).isdigit() else 0, len(area.tracks) - 1))
+            return ("inspect", self.insp_disc.iso_path, self.insp_area_idx, idx)
+        if self.current_view == "extract":
+            if not self.ext_disc or not self.ext_disc.areas:
+                return None
+            area = self.ext_disc.areas[self.ext_area_idx]
+            if not area.tracks:
+                return None
+            sel = self.ext_tree.selection()
+            idx = max(0, min(int(sel[0]) if sel and str(sel[0]).isdigit() else 0, len(area.tracks) - 1))
+            return ("extract", self.ext_disc.iso_path, self.ext_area_idx, idx)
+        if self.current_view == "create":
+            entries = self._active_entries()
+            if not entries:
+                return None
+            sel = self.tree.selection()
+            idx = max(0, min(int(sel[0]) if sel and str(sel[0]).isdigit() else 0, len(entries) - 1))
+            trk = entries[idx].track
+            return ("create", self.active_tab, idx, getattr(trk, "iso_source_path", "") or entries[idx].path)
+        return None
+
     def _play_selected_create_track(self):
         entries = self._active_entries()
         if not entries:
@@ -174,6 +203,7 @@ class AuditionBarMixin:
         ph_inv = bool(self.var_phase_invert.get())
         ch_map = CH_MAP_GUI_MAP.get(self.var_ch_map.get(), "default")
         err_cb = lambda m: self.after(0, lambda msg=m: messagebox.showerror("Audition Playback Error", msg))
+        self._audition_playing_key = self._selected_audition_key()
         if getattr(trk, "iso_source_path", ""):
             try:
                 disc = inspect_sacd_iso(trk.iso_source_path)
@@ -244,9 +274,20 @@ class AuditionBarMixin:
         _pos, _dur, state, _lbl = self.audition_player.get_status()
         if state == "loading":
             self.audition_player.stop()
+            self._audition_playing_key = None
             self.var_play_status.set("Audition: Cancelled")
             return
         if state in ("playing", "paused"):
+            sel_key = self._selected_audition_key()
+            cur_key = getattr(self, "_audition_playing_key", None)
+            if sel_key is not None and cur_key is not None and sel_key != cur_key:
+                if self.current_view == "inspect":
+                    self._play_selected_insp_track()
+                elif self.current_view == "create":
+                    self._play_selected_create_track()
+                else:
+                    self._play_selected_ext_track()
+                return
             self.audition_player.pause_or_resume()
             return
         if self.current_view == "inspect":
@@ -258,7 +299,14 @@ class AuditionBarMixin:
 
     def _audition_stop(self):
         self.audition_player.stop()
+        self._audition_playing_key = None
         self.var_play_status.set("Audition: Stopped")
+        self.var_play_time.set("00:00 / 00:00")
+        for ref in self._audition_ui_refs:
+            try:
+                ref["slider"].set(0.0)
+            except Exception:
+                pass
 
     def _poll_audition_ui(self):
         if not self.winfo_exists():

@@ -189,8 +189,10 @@ typedef struct {
     uint32_t dop_phase;
     volatile float volume;
     volatile LONGLONG frames_played;
+    volatile LONGLONG stream_gen;
 
     HANDLE thread_handle;
+    HANDLE wasapi_stop_evt;
 
     /* WASAPI start params & ready handshake */
     HANDLE init_done_evt;
@@ -200,6 +202,7 @@ typedef struct {
     int req_exclusive;
     int req_bits;
     int req_valid_bits;
+    int dev_conv_f32_from_32;
 
     /* ASIO runtime state */
     IASIO_Obj *asio_drv;
@@ -380,6 +383,17 @@ static void render_convert_frames(
             memcpy(&s, src + i * 4, 4);
             double scaled = (double)s * (double)vol;
             d16[i] = (int16_t)(((int32_t)scaled) >> 16);
+        }
+        return;
+    }
+
+    if (g_eng.dev_conv_f32_from_32) {
+        size_t i;
+        float *df = (float *)dst;
+        for (i = 0; i < total_samples; ++i) {
+            int32_t s;
+            memcpy(&s, src + i * 4, 4);
+            df[i] = (float)(((double)s / 2147483648.0) * (double)vol);
         }
         return;
     }
@@ -637,18 +651,51 @@ static DWORD WINAPI wasapi_thread_proc(LPVOID arg) {
 
     g_eng.dev_pack24_from_32 = 0;
     g_eng.dev_conv16_from_32 = 0;
+    g_eng.dev_conv_f32_from_32 = 0;
     g_eng.dev_bytes_per_sample = g_eng.req_bits / 8;
     g_eng.dev_is_float = g_eng.in_is_float;
 
     if (!g_eng.req_exclusive) {
         /* WASAPI Shared Mode with OS SRC/Mix */
-        build_wfx(&wfx, g_eng.sample_rate, g_eng.channels, g_eng.req_bits, g_eng.req_valid_bits, g_eng.in_is_float);
         hns_period = 400000; /* 40 ms */
         DWORD flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-        hr = IAudioClient_Initialize(client, AUDCLNT_SHAREMODE_SHARED, flags, hns_period, 0, &wfx.Format, NULL);
+        hr = E_FAIL;
+        if (g_eng.in_bytes_per_sample == 4 && !g_eng.in_is_float && !g_eng.is_dop) {
+            /* Attempt 1 (Preferred Windows Shared Mode): 32-bit IEEE Float */
+            build_wfx(&wfx, g_eng.sample_rate, g_eng.channels, 32, 32, 1);
+            g_eng.dev_conv_f32_from_32 = 1;
+            g_eng.dev_bytes_per_sample = 4;
+            g_eng.dev_is_float = 1;
+            hr = IAudioClient_Initialize(client, AUDCLNT_SHAREMODE_SHARED, flags, hns_period, 0, &wfx.Format, NULL);
+        }
+        if (FAILED(hr)) {
+            /* Attempt 2: 32-bit PCM int (24-valid), always re-activating IAudioClient after failed Initialize */
+            if (g_eng.dev_conv_f32_from_32) {
+                g_eng.dev_conv_f32_from_32 = 0;
+                g_eng.dev_bytes_per_sample = g_eng.req_bits / 8;
+                g_eng.dev_is_float = g_eng.in_is_float;
+                IAudioClient_Release(client);
+                client = NULL;
+                hr = IMMDevice_Activate(device, &IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&client);
+                if (FAILED(hr) || !client) {
+                    set_err(g_eng.init_err, sizeof(g_eng.init_err), "IAudioClient re-activation failed.");
+                    goto fail;
+                }
+            }
+            build_wfx(&wfx, g_eng.sample_rate, g_eng.channels, g_eng.req_bits, g_eng.req_valid_bits, g_eng.in_is_float);
+            hr = IAudioClient_Initialize(client, AUDCLNT_SHAREMODE_SHARED, flags, hns_period, 0, &wfx.Format, NULL);
+        }
         if (FAILED(hr) && g_eng.in_bytes_per_sample == 4 && !g_eng.is_dop) {
-            /* Fallback: 16-bit PCM shared with AUTOCONVERTPCM */
+            /* Attempt 3: 16-bit PCM shared with AUTOCONVERTPCM after fresh re-activation */
+            IAudioClient_Release(client);
+            client = NULL;
+            hr = IMMDevice_Activate(device, &IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&client);
+            if (FAILED(hr) || !client) {
+                set_err(g_eng.init_err, sizeof(g_eng.init_err), "IAudioClient re-activation failed.");
+                goto fail;
+            }
             build_wfx(&wfx, g_eng.sample_rate, g_eng.channels, 16, 16, 0);
+            g_eng.dev_conv_f32_from_32 = 0;
             g_eng.dev_conv16_from_32 = 1;
             g_eng.dev_bytes_per_sample = 2;
             g_eng.dev_is_float = 0;
@@ -825,9 +872,18 @@ static DWORD WINAPI wasapi_thread_proc(LPVOID arg) {
     SetEvent(g_eng.init_done_evt);
 
     while (!InterlockedCompareExchange(&g_eng.stop_req, 0, 0)) {
-        DWORD wr = WaitForSingleObject(audio_evt, 250);
-        if (InterlockedCompareExchange(&g_eng.stop_req, 0, 0)) break;
-        if (wr != WAIT_OBJECT_0 && wr != WAIT_TIMEOUT) break;
+        DWORD wr;
+        if (g_eng.wasapi_stop_evt) {
+            HANDLE wh[2] = { g_eng.wasapi_stop_evt, audio_evt };
+            wr = WaitForMultipleObjects(2, wh, FALSE, 250);
+            if (InterlockedCompareExchange(&g_eng.stop_req, 0, 0)) break;
+            if (wr == WAIT_OBJECT_0) break;
+            if (wr != WAIT_OBJECT_0 + 1 && wr != WAIT_TIMEOUT) break;
+        } else {
+            wr = WaitForSingleObject(audio_evt, 250);
+            if (InterlockedCompareExchange(&g_eng.stop_req, 0, 0)) break;
+            if (wr != WAIT_OBJECT_0 && wr != WAIT_TIMEOUT) break;
+        }
 
         UINT32 pad = 0;
         UINT32 avail_frames = buf_frames;
@@ -881,7 +937,11 @@ static DWORD WINAPI wasapi_thread_proc(LPVOID arg) {
             if (InterlockedCompareExchange(&g_eng.eof_reached, 0, 0) && ring_available() == 0) {
                 IAudioRenderClient_ReleaseBuffer(render, avail_frames, 0);
                 InterlockedExchange(&g_eng.finished, 1);
-                Sleep(40);
+                if (g_eng.wasapi_stop_evt) {
+                    WaitForSingleObject(g_eng.wasapi_stop_evt, 40);
+                } else {
+                    Sleep(40);
+                }
                 break;
             }
         }
@@ -889,6 +949,7 @@ static DWORD WINAPI wasapi_thread_proc(LPVOID arg) {
     }
 
     IAudioClient_Stop(client);
+    IAudioClient_Reset(client);
     goto cleanup;
 
 fail:
@@ -1227,7 +1288,11 @@ cleanup:
  * Singleton Lifecycle API
  * ========================================================================= */
 static void audio_close_locked(void) {
+    InterlockedIncrement64(&g_eng.stream_gen);
     InterlockedExchange(&g_eng.stop_req, 1);
+    if (g_eng.wasapi_stop_evt) {
+        SetEvent(g_eng.wasapi_stop_evt);
+    }
     if (g_eng.asio_stop_evt) {
         SetEvent(g_eng.asio_stop_evt);
     }
@@ -1239,6 +1304,10 @@ static void audio_close_locked(void) {
     if (g_eng.init_done_evt) {
         CloseHandle(g_eng.init_done_evt);
         g_eng.init_done_evt = NULL;
+    }
+    if (g_eng.wasapi_stop_evt) {
+        CloseHandle(g_eng.wasapi_stop_evt);
+        g_eng.wasapi_stop_evt = NULL;
     }
     if (g_eng.asio_stop_evt) {
         CloseHandle(g_eng.asio_stop_evt);
@@ -1270,6 +1339,7 @@ EXPORT int audio_open_wasapi(
     ensure_locks();
     EnterCriticalSection(&g_eng.api_lock);
     audio_close_locked();
+    InterlockedIncrement64(&g_eng.stream_gen);
 
     ring_reset();
     InterlockedExchange(&g_eng.stop_req, 0);
@@ -1295,6 +1365,7 @@ EXPORT int audio_open_wasapi(
     g_eng.init_ok = 0;
     g_eng.init_err[0] = '\0';
     g_eng.init_done_evt = CreateEventW(NULL, TRUE, FALSE, NULL);
+    g_eng.wasapi_stop_evt = CreateEventW(NULL, TRUE, FALSE, NULL);
 
     g_eng.thread_handle = CreateThread(NULL, 0, wasapi_thread_proc, NULL, 0, NULL);
     if (!g_eng.thread_handle) {
@@ -1328,6 +1399,7 @@ EXPORT int audio_open_asio(
     ensure_locks();
     EnterCriticalSection(&g_eng.api_lock);
     audio_close_locked();
+    InterlockedIncrement64(&g_eng.stream_gen);
 
     ring_reset();
     InterlockedExchange(&g_eng.stop_req, 0);
@@ -1371,6 +1443,33 @@ EXPORT int audio_open_asio(
     InterlockedExchange(&g_eng.active, 1);
     LeaveCriticalSection(&g_eng.api_lock);
     return 0;
+}
+
+EXPORT uint64_t audio_get_stream_id(void) {
+    LONGLONG g = InterlockedCompareExchange64(&g_eng.stream_gen, 0, 0);
+    return g > 0 ? (uint64_t)g : 0ULL;
+}
+
+EXPORT int audio_write_stream(uint64_t stream_id, const uint8_t *data, int n_bytes) {
+    if (!data || n_bytes <= 0) return 0;
+    if ((uint64_t)InterlockedCompareExchange64(&g_eng.stream_gen, 0, 0) != stream_id) {
+        return -1;
+    }
+    if (!InterlockedCompareExchange(&g_eng.active, 0, 0) || InterlockedCompareExchange(&g_eng.stop_req, 0, 0)) {
+        return -1;
+    }
+    size_t pushed = ring_push(data, (size_t)n_bytes);
+    if (pushed == 0) {
+        Sleep(4);
+        if ((uint64_t)InterlockedCompareExchange64(&g_eng.stream_gen, 0, 0) != stream_id) {
+            return -1;
+        }
+        if (!InterlockedCompareExchange(&g_eng.active, 0, 0) || InterlockedCompareExchange(&g_eng.stop_req, 0, 0)) {
+            return -1;
+        }
+        pushed = ring_push(data, (size_t)n_bytes);
+    }
+    return (int)pushed;
 }
 
 EXPORT int audio_write(const uint8_t *data, int n_bytes) {

@@ -16,8 +16,18 @@ from typing import List, Optional, Tuple
 
 import numpy as np
 
-from sacd_studio.core.dsd_reader import DsdTrack, _write_dsd64_dsf_from_track, load_dsd_track, load_pcm_float32, modulate_pcm_to_dsd
+from sacd_studio.core.dsd_reader import (
+    DsdTrack,
+    _find_wvunpack,
+    _measure_file_lufs,
+    _write_dsd64_dsf_from_track,
+    load_dsd_track,
+    load_pcm_float32,
+    modulate_pcm_to_dsd,
+)
 from sacd_studio.core.dst_encoder import encode_track_to_dst
+from sacd_studio.dsp.loudness import LoudnessInfo, compute_album_lufs
+from sacd_studio.dsp.mastering import compute_target_lufs_gain_db
 from sacd_studio.services.tools_manager import get_parallel_workers
 
 SECTOR_SIZE = 2048
@@ -531,6 +541,138 @@ def _is_pcm_file(path: str) -> bool:
     return bool(path) and os.path.splitext(path)[1].lower() in (".flac", ".wav", ".aiff", ".aif", ".m4a")
 
 
+def _resolve_track_deemph(trk: DsdTrack, deemphasis_mode: str) -> bool:
+    dm = (deemphasis_mode or "off").strip().lower()
+    return (dm == "force") or (dm == "auto" and bool(getattr(trk, "pre_emphasis", False)))
+
+
+def _measure_single_track_lufs(
+    trk: DsdTrack,
+    dc_block: bool = False,
+    hdcd_mode: str = "off",
+    deemphasis_mode: str = "off",
+) -> float:
+    """Measure integrated LUFS for a single DsdTrack (PCM, DSD, CUE slice, ISO track, or RAM DSD)."""
+    deemph = _resolve_track_deemph(trk, deemphasis_mode)
+    if trk.iso_source_path:
+        from sacd_studio.core.dst_encoder import _find_cladst
+        from sacd_studio.core.sacd_extractor import (
+            _extract_raw_frames,
+            _write_dff,
+            _write_dsf_from_interleaved_frames,
+            inspect_sacd_iso,
+        )
+
+        disc = inspect_sacd_iso(trk.iso_source_path)
+        area = disc.areas[max(0, min(trk.iso_area_index, len(disc.areas) - 1))]
+        frames, src_is_dst = _extract_raw_frames(disc, trk.iso_start_lsn, trk.iso_length_lsn)
+        if not frames:
+            return -70.0
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        with tempfile.TemporaryDirectory(prefix="sacd_isolufs_") as tmp:
+            tmp_dsf = os.path.join(tmp, "track.dsf")
+            if src_is_dst:
+                cladst = _find_cladst()
+                tmp_dff = os.path.join(tmp, "dst.dff")
+                _write_dff(frames, area.channels, area.sample_rate, tmp_dff, is_dst=True)
+                res = subprocess.run([cladst, "-d", "-f", tmp_dff, tmp_dsf], capture_output=True, text=True, creationflags=creation_flags)
+                if res.returncode != 0 or not os.path.isfile(tmp_dsf):
+                    raise RuntimeError(f"DST decode failed during LUFS scan: {(res.stderr or res.stdout).strip()}")
+            else:
+                _write_dsf_from_interleaved_frames(frames, area.channels, area.sample_rate, tmp_dsf, b"")
+            return _measure_file_lufs(
+                tmp_dsf,
+                is_dsd=True,
+                hdcd_mode="off",
+                dc_block=dc_block,
+                deemphasis=deemph,
+                start_sec=float(getattr(trk, "start_sec", 0.0) or 0.0),
+                end_sec=getattr(trk, "end_sec", None),
+            )
+
+    if trk.channel_data:
+        with tempfile.TemporaryDirectory(prefix="sacd_memlufs_") as tmp:
+            tmp_dsf = os.path.join(tmp, "mem.dsf")
+            _write_dsd64_dsf_from_track(trk, tmp_dsf)
+            return _measure_file_lufs(tmp_dsf, is_dsd=True, hdcd_mode="off", dc_block=dc_block, deemphasis=deemph)
+
+    src = trk.source_path
+    ext = os.path.splitext(src)[1].lower()
+    if ext == ".wv":
+        wvunpack = _find_wvunpack()
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        with tempfile.TemporaryDirectory(prefix="sacd_wvlufs_") as tmp:
+            tmp_dsf = os.path.join(tmp, "unpacked.dsf")
+            res = subprocess.run([wvunpack, "--dsf", "-y", "-q", src, "-o", tmp_dsf], capture_output=True, text=True, creationflags=creation_flags)
+            if res.returncode != 0 or not os.path.isfile(tmp_dsf):
+                raise RuntimeError(f"WavPack unpack failed during LUFS scan: {(res.stderr or res.stdout).strip()}")
+            return _measure_file_lufs(
+                tmp_dsf,
+                is_dsd=True,
+                hdcd_mode="off",
+                dc_block=dc_block,
+                deemphasis=deemph,
+                start_sec=float(getattr(trk, "start_sec", 0.0) or 0.0),
+                end_sec=getattr(trk, "end_sec", None),
+            )
+
+    is_dsd = ext in (".dsf", ".dff")
+    return _measure_file_lufs(
+        src,
+        is_dsd=is_dsd,
+        hdcd_mode="off" if is_dsd else hdcd_mode,
+        dc_block=dc_block,
+        deemphasis=deemph,
+        start_sec=float(getattr(trk, "start_sec", 0.0) or 0.0),
+        end_sec=getattr(trk, "end_sec", None),
+    )
+
+
+def _compute_area_lufs_gains(
+    tracks: List[DsdTrack],
+    target_lufs: Optional[float],
+    lufs_mode: str = "album",
+    dc_block: bool = False,
+    hdcd_mode: str = "off",
+    deemphasis_mode: str = "off",
+    workers: int = 0,
+    progress_cb=None,
+    step_offset: int = 0,
+    total_steps: int = 1,
+    cancel_event=None,
+) -> List[float]:
+    """Scan integrated loudness across `tracks` and return linear gain shifts in dB."""
+    if target_lufs is None or not tracks:
+        return [0.0] * len(tracks)
+
+    tgt = float(target_lufs)
+    eff_workers = 1 if workers == 1 else get_parallel_workers(workers)
+    if progress_cb:
+        progress_cb(step_offset, total_steps, f"Scanning LUFS for Target {tgt:g} LUFS ({lufs_mode})...")
+
+    def _scan(t: DsdTrack) -> float:
+        if cancel_event is not None and cancel_event.is_set():
+            raise BuildCancelledError("Build cancelled by user.")
+        return _measure_single_track_lufs(t, dc_block=dc_block, hdcd_mode=hdcd_mode, deemphasis_mode=deemphasis_mode)
+
+    if eff_workers > 1 and len(tracks) > 1:
+        with ThreadPoolExecutor(max_workers=min(eff_workers, len(tracks))) as pool:
+            lufs_vals = list(pool.map(_scan, tracks))
+    else:
+        lufs_vals = [_scan(t) for t in tracks]
+
+    if (lufs_mode or "album").strip().lower() == "track":
+        return [compute_target_lufs_gain_db(v, tgt) for v in lufs_vals]
+
+    stats = [
+        LoudnessInfo(integrated_lufs=v, loudness_range_lu=0.0, true_peak_dbfs=-1.0, replaygain_db=0.0, peak_linear=1.0)
+        for v in lufs_vals
+    ]
+    alb_lufs = compute_album_lufs(stats)
+    alb_gain = compute_target_lufs_gain_db(alb_lufs, tgt)
+    return [alb_gain] * len(tracks)
+
+
 def _load_iso_source_track(
     trk: DsdTrack,
     use_dst: bool = False,
@@ -543,6 +685,10 @@ def _load_iso_source_track(
     channel_map: str = "default",
     workers: int = 0,
     allow_dst_passthrough: bool = True,
+    pre_sdm_limiter: str = "off",
+    hdcd_mode: str = "off",
+    deemphasis_mode: str = "off",
+    gain_db: float = 0.0,
 ) -> Tuple[str, object]:
     """Load an ISO-sourced track for lossless compilation / re-authoring."""
     from sacd_studio.core.dst_encoder import _find_cladst
@@ -557,7 +703,16 @@ def _load_iso_source_track(
     if not frames:
         raise ValueError(f"No audio frames found for ISO track '{trk.title}'.")
 
-    has_dsp = bool(dc_block or phase_invert or (channel_map or "default") != "default")
+    deemph_active = _resolve_track_deemph(trk, deemphasis_mode)
+    eff_deemph_mode = "force" if deemph_active else "off"
+    has_dsp = bool(
+        dc_block
+        or phase_invert
+        or (channel_map or "default") != "default"
+        or ((pre_sdm_limiter or "off").strip().lower() != "off")
+        or deemph_active
+        or abs(float(gain_db or 0.0)) > 1e-6
+    )
     has_trim = bool((trk.start_sec or 0.0) > 0.0 or trk.end_sec is not None)
     if src_is_dst and use_dst and allow_dst_passthrough and not has_dsp and not has_trim and (trk.pregap_sec or 0.0) <= 0.0:
         return ("dst_frames", frames)
@@ -584,6 +739,10 @@ def _load_iso_source_track(
                 phase_invert=phase_invert,
                 channel_map=channel_map,
                 workers=workers,
+                pre_sdm_limiter=pre_sdm_limiter,
+                hdcd_mode="off",
+                deemphasis_mode=eff_deemph_mode,
+                gain_db=gain_db,
             )
     else:
         raw = b"".join(frames)
@@ -614,6 +773,10 @@ def _load_iso_source_track(
                     phase_invert=phase_invert,
                     channel_map=channel_map,
                     workers=workers,
+                    pre_sdm_limiter=pre_sdm_limiter,
+                    hdcd_mode="off",
+                    deemphasis_mode=eff_deemph_mode,
+                    gain_db=gain_db,
                 )
 
     loaded.title = trk.title
@@ -628,6 +791,7 @@ def _load_iso_source_track(
     loaded.genre = trk.genre
     loaded.source_path = trk.source_path or trk.iso_source_path
     loaded.pregap_sec = trk.pregap_sec
+    loaded.pre_emphasis = bool(getattr(trk, "pre_emphasis", False))
     return ("dsd_track", loaded)
 
 
@@ -646,8 +810,31 @@ def _make_downmixed_stereo_tracks(
     phase_invert: bool = False,
     channel_map: str = "default",
     workers: int = 0,
+    pre_sdm_limiter: str = "off",
+    hdcd_mode: str = "off",
+    deemphasis_mode: str = "off",
+    target_lufs: Optional[float] = None,
+    lufs_mode: str = "album",
+    precomputed_gains: Optional[List[float]] = None,
 ) -> List[DsdTrack]:
     """Generate Stereo 2.0 tracks from multichannel tracks via ITU-R BS.775 downmix."""
+    gains = (
+        precomputed_gains
+        if precomputed_gains is not None
+        else _compute_area_lufs_gains(
+            mch_tracks,
+            target_lufs=target_lufs,
+            lufs_mode=lufs_mode,
+            dc_block=dc_block,
+            hdcd_mode=hdcd_mode,
+            deemphasis_mode=deemphasis_mode,
+            workers=workers,
+            progress_cb=progress_cb,
+            step_offset=step_offset,
+            total_steps=total_steps,
+            cancel_event=cancel_event,
+        )
+    )
     stereo_out: List[DsdTrack] = []
     pcm_sdm_states = None
     for idx, trk in enumerate(mch_tracks):
@@ -657,6 +844,10 @@ def _make_downmixed_stereo_tracks(
             progress_cb(step_offset + idx, total_steps, f"Downmixing BS.775 Stereo track {idx + 1}/{len(mch_tracks)}: {trk.title}")
         if (trk.pregap_sec or 0.0) > 0.0:
             pcm_sdm_states = None
+
+        trk_gain = gains[idx] if idx < len(gains) else 0.0
+        deemph = _resolve_track_deemph(trk, deemphasis_mode)
+        trk_de_mode = "force" if deemph else deemphasis_mode
 
         if trk.channel_data:
             pcm_sdm_states = None
@@ -676,6 +867,10 @@ def _make_downmixed_stereo_tracks(
                     phase_invert=phase_invert,
                     channel_map=channel_map,
                     workers=workers,
+                    pre_sdm_limiter=pre_sdm_limiter,
+                    hdcd_mode="off",
+                    deemphasis_mode=trk_de_mode,
+                    gain_db=trk_gain,
                 )
         elif trk.iso_source_path:
             pcm_sdm_states = None
@@ -694,6 +889,10 @@ def _make_downmixed_stereo_tracks(
                     phase_invert=phase_invert,
                     channel_map=channel_map,
                     workers=workers,
+                    pre_sdm_limiter=pre_sdm_limiter,
+                    hdcd_mode="off",
+                    deemphasis_mode=trk_de_mode,
+                    gain_db=trk_gain,
                 )
         elif _is_pcm_file(trk.source_path):
             samples = load_pcm_float32(
@@ -706,6 +905,10 @@ def _make_downmixed_stereo_tracks(
                 dc_block=dc_block,
                 phase_invert=phase_invert,
                 channel_map=channel_map,
+                hdcd_mode=hdcd_mode,
+                deemphasis=deemph,
+                gain_db=trk_gain,
+                pre_sdm_limiter=pre_sdm_limiter,
             )
             ch_data, pcm_sdm_states = modulate_pcm_to_dsd(
                 samples,
@@ -738,6 +941,10 @@ def _make_downmixed_stereo_tracks(
                 phase_invert=phase_invert,
                 channel_map=channel_map,
                 workers=workers,
+                pre_sdm_limiter=pre_sdm_limiter,
+                hdcd_mode=hdcd_mode,
+                deemphasis_mode=trk_de_mode,
+                gain_db=trk_gain,
             )
 
         st_trk.title = trk.title
@@ -752,6 +959,7 @@ def _make_downmixed_stereo_tracks(
         st_trk.genre = trk.genre
         st_trk.source_path = trk.source_path
         st_trk.pregap_sec = trk.pregap_sec
+        st_trk.pre_emphasis = bool(getattr(trk, "pre_emphasis", False))
         stereo_out.append(st_trk)
     return stereo_out
 
@@ -776,6 +984,12 @@ def _prepare_area(
     phase_invert: bool = False,
     channel_map: str = "default",
     workers: int = 0,
+    pre_sdm_limiter: str = "off",
+    hdcd_mode: str = "off",
+    deemphasis_mode: str = "off",
+    target_lufs: Optional[float] = None,
+    lufs_mode: str = "album",
+    precomputed_gains: Optional[List[float]] = None,
 ):
     channels = tracks[0].channels
     for t in tracks:
@@ -805,6 +1019,24 @@ def _prepare_area(
     eff_workers = 1 if workers == 1 else get_parallel_workers(workers)
     use_parallel_dst = bool(use_dst and eff_workers > 1 and len(tracks) > 1)
 
+    track_gains = (
+        precomputed_gains
+        if precomputed_gains is not None
+        else _compute_area_lufs_gains(
+            tracks,
+            target_lufs=target_lufs,
+            lufs_mode=lufs_mode,
+            dc_block=dc_block,
+            hdcd_mode=hdcd_mode,
+            deemphasis_mode=deemphasis_mode,
+            workers=eff_workers,
+            progress_cb=progress_cb,
+            step_offset=step_offset,
+            total_steps=total_steps,
+            cancel_event=cancel_event,
+        )
+    )
+
     pcm_sdm_states = None
     pending_pcm: Optional[Tuple[int, np.ndarray]] = None
     carry_ch: Optional[List[bytes]] = None
@@ -820,6 +1052,10 @@ def _prepare_area(
         pregap_frames = max(0, int(round((trk.pregap_sec or 0.0) * 75.0)))
         if pregap_frames > 0:
             pcm_sdm_states = None
+
+        trk_gain = track_gains[idx] if idx < len(track_gains) else 0.0
+        trk_deemph = _resolve_track_deemph(trk, deemphasis_mode)
+        trk_de_mode = "force" if trk_deemph else deemphasis_mode
 
         active_trk = trk
         if not trk.channel_data:
@@ -840,6 +1076,10 @@ def _prepare_area(
                     channel_map=channel_map,
                     workers=eff_workers,
                     allow_dst_passthrough=(carry_ch is None),
+                    pre_sdm_limiter=pre_sdm_limiter,
+                    hdcd_mode=hdcd_mode,
+                    deemphasis_mode=trk_de_mode,
+                    gain_db=trk_gain,
                 )
                 if kind == "dst_frames":
                     carry_ch = None
@@ -859,6 +1099,10 @@ def _prepare_area(
                         dc_block=dc_block,
                         phase_invert=phase_invert,
                         channel_map=channel_map,
+                        hdcd_mode=hdcd_mode,
+                        deemphasis=trk_deemph,
+                        gain_db=trk_gain,
+                        pre_sdm_limiter=pre_sdm_limiter,
                     )
 
                 if crossfade_sec > 0.0 and idx + 1 < len(tracks):
@@ -869,6 +1113,8 @@ def _prepare_area(
                         and _is_pcm_file(nxt.source_path)
                         and (nxt.pregap_sec or 0.0) <= 0.0
                     ):
+                        nxt_gain = track_gains[idx + 1] if (idx + 1) < len(track_gains) else 0.0
+                        nxt_deemph = _resolve_track_deemph(nxt, deemphasis_mode)
                         nxt_samples = load_pcm_float32(
                             nxt.source_path,
                             channels,
@@ -878,6 +1124,10 @@ def _prepare_area(
                             dc_block=dc_block,
                             phase_invert=phase_invert,
                             channel_map=channel_map,
+                            hdcd_mode=hdcd_mode,
+                            deemphasis=nxt_deemph,
+                            gain_db=nxt_gain,
+                            pre_sdm_limiter=pre_sdm_limiter,
                         )
                         cf_n = min(int(round(crossfade_sec * 352800)), len(samples) // 3, len(nxt_samples) // 3)
                         if cf_n > 0:
@@ -929,6 +1179,10 @@ def _prepare_area(
                     phase_invert=phase_invert,
                     channel_map=channel_map,
                     workers=eff_workers,
+                    pre_sdm_limiter=pre_sdm_limiter,
+                    hdcd_mode=hdcd_mode,
+                    deemphasis_mode=trk_de_mode,
+                    gain_db=trk_gain,
                 )
                 active_trk.title = trk.title
                 active_trk.artist = trk.artist
@@ -940,24 +1194,64 @@ def _prepare_area(
                 active_trk.pregap_sec = trk.pregap_sec
         else:
             pcm_sdm_states = None
-            active_trk = DsdTrack(
-                title=trk.title,
-                channels=trk.channels,
-                sample_rate=trk.sample_rate,
-                sample_count=trk.sample_count,
-                channel_data=list(trk.channel_data),
-                artist=trk.artist,
-                album=trk.album,
-                album_artist=trk.album_artist,
-                composer=trk.composer,
-                songwriter=trk.songwriter,
-                arranger=trk.arranger,
-                isrc=trk.isrc,
-                year=trk.year,
-                genre=trk.genre,
-                source_path=trk.source_path,
-                pregap_sec=trk.pregap_sec,
+            has_ram_dsp = bool(
+                dc_block
+                or phase_invert
+                or (channel_map or "default") != "default"
+                or ((pre_sdm_limiter or "off").strip().lower() != "off")
+                or trk_deemph
+                or abs(float(trk_gain or 0.0)) > 1e-6
             )
+            if has_ram_dsp:
+                with tempfile.TemporaryDirectory(prefix="sacd_ramdsp_") as tmp:
+                    tmp_dsf = os.path.join(tmp, "ram.dsf")
+                    _write_dsd64_dsf_from_track(trk, tmp_dsf)
+                    active_trk = load_dsd_track(
+                        tmp_dsf,
+                        sdm_order=sdm_order,
+                        sdm_dither=sdm_dither,
+                        dsd_preset=dsd_preset,
+                        custom_profile=custom_profile,
+                        dc_block=dc_block,
+                        phase_invert=phase_invert,
+                        channel_map=channel_map,
+                        workers=eff_workers,
+                        pre_sdm_limiter=pre_sdm_limiter,
+                        hdcd_mode="off",
+                        deemphasis_mode=trk_de_mode,
+                        gain_db=trk_gain,
+                    )
+                    active_trk.title = trk.title
+                    active_trk.artist = trk.artist
+                    active_trk.album = trk.album
+                    active_trk.album_artist = trk.album_artist
+                    active_trk.composer = trk.composer
+                    active_trk.songwriter = trk.songwriter
+                    active_trk.arranger = trk.arranger
+                    active_trk.isrc = trk.isrc
+                    active_trk.year = trk.year
+                    active_trk.genre = trk.genre
+                    active_trk.source_path = trk.source_path
+                    active_trk.pregap_sec = trk.pregap_sec
+            else:
+                active_trk = DsdTrack(
+                    title=trk.title,
+                    channels=trk.channels,
+                    sample_rate=trk.sample_rate,
+                    sample_count=trk.sample_count,
+                    channel_data=list(trk.channel_data),
+                    artist=trk.artist,
+                    album=trk.album,
+                    album_artist=trk.album_artist,
+                    composer=trk.composer,
+                    songwriter=trk.songwriter,
+                    arranger=trk.arranger,
+                    isrc=trk.isrc,
+                    year=trk.year,
+                    genre=trk.genre,
+                    source_path=trk.source_path,
+                    pregap_sec=trk.pregap_sec,
+                )
 
         if cancel_event is not None and cancel_event.is_set():
             raise BuildCancelledError("Build cancelled by user.")
@@ -1084,11 +1378,17 @@ def build_sacd_iso(
     phase_invert: bool = False,
     channel_map: str = "default",
     workers: int = 0,
+    pre_sdm_limiter: str = "off",
+    hdcd_mode: str = "off",
+    deemphasis_mode: str = "off",
+    target_lufs: Optional[float] = None,
+    lufs_mode: str = "album",
 ):
     """
     Build an SACD ISO from stereo tracks (`tracks`), multichannel tracks (`mch_tracks`), or both.
     Supports DST compression, gapless authoring, PCM crossfades, INDEX 00 pre-gaps,
-    custom SDM JSON profiles (orders 3-8), mastering DSP (DC block, phase invert, channel remap),
+    custom SDM JSON profiles (orders 3-8), mastering DSP (Pre-SDM limiter/soft-clipper,
+    HDCD decode, IEC 60908 de-emphasis, Target LUFS normalization, DC block, phase invert, channel remap),
     ITU-R BS.775 Auto Dual-Area stereo downmix, lossless ISO track compilation, and parallel encoding.
     """
     stereo_list: List[DsdTrack] = []
@@ -1108,8 +1408,23 @@ def build_sacd_iso(
     extra_downmix_steps = len(mch_list) if (auto_stereo_downmix and mch_list and not stereo_list) else 0
     total_steps = len(stereo_list) + len(mch_list) + extra_downmix_steps * 2 + 1
     step_cursor = 0
+    mch_precomputed_gains: Optional[List[float]] = None
 
     if auto_stereo_downmix and mch_list and not stereo_list:
+        if target_lufs is not None:
+            mch_precomputed_gains = _compute_area_lufs_gains(
+                mch_list,
+                target_lufs=target_lufs,
+                lufs_mode=lufs_mode,
+                dc_block=dc_block,
+                hdcd_mode=hdcd_mode,
+                deemphasis_mode=deemphasis_mode,
+                workers=workers,
+                progress_cb=progress_cb,
+                step_offset=0,
+                total_steps=total_steps,
+                cancel_event=cancel_event,
+            )
         stereo_list = _make_downmixed_stereo_tracks(
             mch_list,
             progress_cb=progress_cb,
@@ -1125,6 +1440,12 @@ def build_sacd_iso(
             phase_invert=phase_invert,
             channel_map=channel_map,
             workers=workers,
+            pre_sdm_limiter=pre_sdm_limiter,
+            hdcd_mode=hdcd_mode,
+            deemphasis_mode=deemphasis_mode,
+            target_lufs=target_lufs,
+            lufs_mode=lufs_mode,
+            precomputed_gains=mch_precomputed_gains,
         )
         step_cursor += len(mch_list)
 
@@ -1139,6 +1460,8 @@ def build_sacd_iso(
             crossfade_sec=crossfade_sec, sdm_order=sdm_order, sdm_dither=sdm_dither, dsd_preset=dsd_preset,
             custom_profile=custom_profile, dc_block=dc_block, phase_invert=phase_invert,
             channel_map=channel_map, workers=workers,
+            pre_sdm_limiter=pre_sdm_limiter, hdcd_mode=hdcd_mode, deemphasis_mode=deemphasis_mode,
+            target_lufs=target_lufs, lufs_mode=lufs_mode,
         )
         cur_lsn = area1["next_lsn"]
         step_cursor += len(stereo_list)
@@ -1150,6 +1473,8 @@ def build_sacd_iso(
             crossfade_sec=crossfade_sec, sdm_order=sdm_order, sdm_dither=sdm_dither, dsd_preset=dsd_preset,
             custom_profile=custom_profile, dc_block=dc_block, phase_invert=phase_invert,
             channel_map=channel_map, workers=workers,
+            pre_sdm_limiter=pre_sdm_limiter, hdcd_mode=hdcd_mode, deemphasis_mode=deemphasis_mode,
+            target_lufs=target_lufs, lufs_mode=lufs_mode, precomputed_gains=mch_precomputed_gains,
         )
         cur_lsn = area2["next_lsn"]
 

@@ -32,9 +32,14 @@ from sacd_studio.ui.dialogs import (
     PickIsoTracksDialog,
     SpectrumAnalyzerDialog,
     ToolsSettingsDialog,
-    TranscodeDsdDialog,
 )
-from sacd_studio.ui.tabs import BatchTabMixin, CreateTabMixin, ExtractTabMixin, InspectTabMixin
+from sacd_studio.ui.tabs import (
+    BatchTabMixin,
+    CreateTabMixin,
+    ExtractTabMixin,
+    InspectTabMixin,
+    TranscodeTabMixin,
+)
 from sacd_studio.ui.theme import *  # noqa: F403
 from sacd_studio.ui.theme import _find_icon_path, _fmt_channels, _fmt_duration, _open_folder_in_explorer
 from sacd_studio.ui.widgets import AuditionBarMixin, configure_treeview_style
@@ -45,6 +50,7 @@ class SacdBuilderApp(
     ExtractTabMixin,
     InspectTabMixin,
     BatchTabMixin,
+    TranscodeTabMixin,
     AuditionBarMixin,
     ctk.CTk,
 ):
@@ -105,6 +111,11 @@ class SacdBuilderApp(
         self.var_ch_map = tk.StringVar(value="Default Layout")
         self.var_gapless = tk.BooleanVar(value=True)
         self.var_crossfade = tk.StringVar(value="0.0")
+        self.var_pre_sdm_limiter = tk.StringVar(value="Off")
+        self.var_target_lufs = tk.StringVar(value="Off")
+        self.var_lufs_mode = tk.StringVar(value="Album LUFS")
+        self.var_hdcd_mode = tk.StringVar(value="Off")
+        self.var_deemph_mode = tk.StringVar(value="Off")
         self.var_status = tk.StringVar(value="Ready — Drop files/folders/.cue/.sacdproj here, or click + Add Files.")
         self.var_summary = tk.StringVar(value="No areas  •  0 track(s)  •  00:00")
 
@@ -134,6 +145,9 @@ class SacdBuilderApp(
         self.var_ext_dc_block = tk.BooleanVar(value=False)
         self.var_ext_phase_invert = tk.BooleanVar(value=False)
         self.var_ext_ch_map = tk.StringVar(value="Default Layout")
+        self.var_ext_target_lufs = tk.StringVar(value="Off")
+        self.var_ext_lufs_mode = tk.StringVar(value="Album LUFS")
+        self.var_ext_deemph = tk.BooleanVar(value=False)
         self.var_ext_info = tk.StringVar(value="Drop an SACD .iso file here or click Open SACD ISO...")
         self.var_ext_status = tk.StringVar(value="Ready.")
 
@@ -174,6 +188,27 @@ class SacdBuilderApp(
         self.var_watch_active = tk.BooleanVar(value=False)
         self.var_batch_status = tk.StringVar(value="Ready — Queue album folders, ISOs, or DSD128+ transcodes.")
 
+        # Expert Workspace Transcoder state
+        self.transcode_items: List[dict] = []
+        self.transcoding = False
+        self.transcode_cancel = threading.Event()
+        self.tc_custom_sdm_profile = self.custom_sdm_profile
+        self.var_tc_outdir = tk.StringVar(value="")
+        self.var_tc_fmt = tk.StringVar(value="DSF (.dsf)")
+        self.var_tc_sdm_order = tk.StringVar(value="7th-Order CRFB")
+        self.var_tc_sdm_dither = tk.StringVar(value="TPDF")
+        self.var_tc_dsd_preset = tk.StringVar(value="Archival (Max)")
+        self.var_tc_pre_sdm_limiter = tk.StringVar(value="Off")
+        self.var_tc_target_lufs = tk.StringVar(value="Off")
+        self.var_tc_hdcd = tk.StringVar(value="Off")
+        self.var_tc_deemph = tk.StringVar(value="Off")
+        self.var_tc_dc_block = tk.BooleanVar(value=False)
+        self.var_tc_phase_invert = tk.BooleanVar(value=False)
+        self.var_tc_ch_map = tk.StringVar(value="Default Layout")
+        self.var_tc_gain = tk.StringVar(value="+0 dB")
+        self.var_tc_count = tk.StringVar(value="0 file(s) queued")
+        self.var_tc_status = tk.StringVar(value="Ready — Drop DSD128+ or hi-res PCM files here, or click + Add Files.")
+
         # Quick Audition Player state
         self.audition_player = QuickAuditionPlayer()
         self.var_play_status = tk.StringVar(value="Audition: Idle (select a track and click Play)")
@@ -184,6 +219,7 @@ class SacdBuilderApp(
             value=AUDIO_MODE_INV_MAP.get(str(self.settings.get("audio_output_mode", "wasapi_shared")), "WASAPI Shared")
         )
         self._audition_seek_dragging = False
+        self._audition_playing_key = None
         self._apply_audio_output_settings()
 
         self.current_view = "create"
@@ -229,6 +265,9 @@ class SacdBuilderApp(
             if self.current_view == "batch" and self.batch_tree.selection():
                 self._batch_remove_selected()
                 return "break"
+            if self.current_view == "transcode" and self.transcode_tree.selection():
+                self._tc_remove_selected()
+                return "break"
             return None
 
         def _on_open(_evt):
@@ -238,6 +277,8 @@ class SacdBuilderApp(
                 self._open_iso_for_inspect()
             elif self.current_view == "extract":
                 self._open_iso_for_extract()
+            elif self.current_view == "transcode":
+                self._tc_add_files()
             else:
                 self._add_files()
             return "break"
@@ -303,6 +344,11 @@ class SacdBuilderApp(
                 self._inspect_iso_path(paths[0])
             return
 
+        # If currently on Workspace Transcoder tab, add dropped audio files / folders there
+        if self.current_view == "transcode":
+            self._tc_append_paths(paths)
+            return
+
         # Expand dropped folders into supported audio/cue files
         expanded: List[str] = []
         for p in paths:
@@ -327,7 +373,7 @@ class SacdBuilderApp(
         sidebar = ctk.CTkFrame(self, width=222, fg_color=BG_SIDEBAR, corner_radius=0, border_width=0)
         sidebar.grid(row=0, column=0, sticky="nsew")
         sidebar.grid_propagate(False)
-        sidebar.rowconfigure(7, weight=1)
+        sidebar.rowconfigure(8, weight=1)
 
         div = ctk.CTkFrame(sidebar, width=1, fg_color=BORDER, corner_radius=0)
         div.place(relx=1.0, rely=0, relheight=1.0, anchor="ne")
@@ -393,9 +439,16 @@ class SacdBuilderApp(
         )
         self.nav_batch.grid(row=6, column=0, sticky="ew", padx=12, pady=3)
 
-        # Bottom Project, Transcoder & Settings section
+        self.nav_transcode = ctk.CTkButton(
+            sidebar, text="  ⇄   DSD Transcoder", anchor="w", height=38, corner_radius=8,
+            font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
+            command=lambda: self._show_view("transcode"),
+        )
+        self.nav_transcode.grid(row=7, column=0, sticky="ew", padx=12, pady=3)
+
+        # Bottom Project & Settings section
         proj_box = ctk.CTkFrame(sidebar, fg_color="transparent")
-        proj_box.grid(row=8, column=0, sticky="ew", padx=12, pady=(0, 18))
+        proj_box.grid(row=9, column=0, sticky="ew", padx=12, pady=(0, 18))
         self.lbl_proj_hdr = ctk.CTkLabel(
             proj_box, text="PROJECT & TOOLS", font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"), text_color=TEXT_DIM
         )
@@ -412,12 +465,6 @@ class SacdBuilderApp(
             font=ctk.CTkFont(family="Segoe UI", size=12), command=self._save_project,
         )
         self.btn_proj_save.pack(fill="x", pady=2)
-        self.btn_transcode_dsd = ctk.CTkButton(
-            proj_box, text="  ⇄   DSD128+ -> DSD64", anchor="w", height=30, corner_radius=8,
-            fg_color="transparent", hover_color=BTN_SEC, text_color=TEXT_MUTED,
-            font=ctk.CTkFont(family="Segoe UI", size=12), command=self._open_transcoder,
-        )
-        self.btn_transcode_dsd.pack(fill="x", pady=2)
         ctk.CTkButton(
             proj_box, text="  ⚙  Tools & Settings...", anchor="w", height=32, corner_radius=8,
             fg_color="transparent", hover_color=BTN_SEC, text_color=BADGE_FG,
@@ -435,6 +482,7 @@ class SacdBuilderApp(
         self.view_extract = self._build_extract_view(self.content)
         self.view_inspect = self._build_inspect_view(self.content)
         self.view_batch = self._build_batch_view(self.content)
+        self.view_transcode = self._build_transcode_view(self.content)
 
     def _on_ui_mode_change(self, val: str):
         mode = "expert" if val.lower().startswith("expert") else "basic"
@@ -461,18 +509,18 @@ class SacdBuilderApp(
         if is_exp:
             self.nav_inspect.grid(row=5, column=0, sticky="ew", padx=12, pady=3)
             self.nav_batch.grid(row=6, column=0, sticky="ew", padx=12, pady=3)
+            self.nav_transcode.grid(row=7, column=0, sticky="ew", padx=12, pady=3)
             self.lbl_proj_hdr.pack(anchor="w", padx=6, pady=(0, 6))
             self.btn_proj_open.pack(fill="x", pady=2)
             self.btn_proj_save.pack(fill="x", pady=2)
-            self.btn_transcode_dsd.pack(fill="x", pady=2)
         else:
             self.nav_inspect.grid_remove()
             self.nav_batch.grid_remove()
+            self.nav_transcode.grid_remove()
             self.btn_proj_open.pack_forget()
             self.btn_proj_save.pack_forget()
-            self.btn_transcode_dsd.pack_forget()
             self.lbl_proj_hdr.pack_forget()
-            if self.current_view in ("inspect", "batch"):
+            if self.current_view in ("inspect", "batch", "transcode"):
                 self._show_view("create")
 
         # Audition bar A/B & audio output mode controls
@@ -502,6 +550,8 @@ class SacdBuilderApp(
                 self.xfade_wrap.pack(side="left")
                 self.create_dsp_row1.grid()
                 self.create_dsp_row2.grid()
+                if hasattr(self, "create_dsp_row3"):
+                    self.create_dsp_row3.grid()
             else:
                 self.meta_pub_cat_row.grid_remove()
                 self.create_cp_row.grid_remove()
@@ -509,6 +559,8 @@ class SacdBuilderApp(
                 self.xfade_wrap.pack_forget()
                 self.create_dsp_row1.grid_remove()
                 self.create_dsp_row2.grid_remove()
+                if hasattr(self, "create_dsp_row3"):
+                    self.create_dsp_row3.grid_remove()
 
         # View 2: Extract SACD ISO
         if hasattr(self, "btn_ext_scan"):
@@ -541,7 +593,8 @@ class SacdBuilderApp(
             self._on_ext_fmt_change(self.var_ext_fmt.get())
 
     def _open_transcoder(self):
-        TranscodeDsdDialog(self, self)
+        self._set_ui_mode("expert", persist=True)
+        self._show_view("transcode")
 
     def _on_close(self):
         try:
@@ -549,6 +602,7 @@ class SacdBuilderApp(
             self.ext_cancel.set()
             self.insp_cancel.set()
             self.batch_cancel.set()
+            self.transcode_cancel.set()
             if self.watch_service is not None:
                 self.watch_service.stop()
             self.audition_player.cleanup()
@@ -589,6 +643,7 @@ class SacdBuilderApp(
             "extract": (self.view_extract, self.nav_extract),
             "inspect": (self.view_inspect, self.nav_inspect),
             "batch": (self.view_batch, self.nav_batch),
+            "transcode": (self.view_transcode, self.nav_transcode),
         }
         for key, (view, btn) in views.items():
             if key == name:

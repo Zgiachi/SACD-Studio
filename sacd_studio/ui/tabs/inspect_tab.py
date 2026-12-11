@@ -382,6 +382,7 @@ class InspectTabMixin:
         idx = int(sel[0]) if sel else 0
         idx = max(0, min(idx, len(area.tracks) - 1))
         trk = area.tracks[idx]
+        self._audition_playing_key = self._selected_audition_key()
         self.audition_player.play_iso_track_ab(
             self.insp_disc,
             area,

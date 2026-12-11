@@ -770,7 +770,7 @@ def test_12_gui_ui_modes_ast_and_cli_e2e(tmp: Path):
                 classes[n.name] = n
 
     assert "SacdBuilderApp" in classes
-    app_mix_names = ("SacdBuilderApp", "CreateTabMixin", "ExtractTabMixin", "InspectTabMixin", "BatchTabMixin", "AuditionBarMixin")
+    app_mix_names = ("SacdBuilderApp", "CreateTabMixin", "ExtractTabMixin", "InspectTabMixin", "BatchTabMixin", "TranscodeTabMixin", "AuditionBarMixin")
     methods = set()
     for cname in app_mix_names:
         assert cname in classes, f"Missing UI class {cname}"

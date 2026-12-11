@@ -5,9 +5,10 @@ A dark-studio desktop application (CustomTkinter GUI + full CLI) for legitimate 
 ---
 
 ## Core Capabilities
-- **Authoring & Transcoding:** Create 2.0 Stereo, 4.0/5.0/5.1 Multichannel, or Dual-Area Scarlet Book SACD ISOs from `.dsf`, `.dff`, `.wv`, `.flac`, `.wav`, `.aiff`, `.m4a`, `.cue`, or lossless ISO track selections. Built-in C Sigma-Delta Modulator (`5th CRFB`, `5th Gentle`, `7th CRFB`, `8th CLANS`, plus custom JSON profiles) with FTZ/DAZ denormal protection.
-- **Extraction & DSP:** Extract SACD ISOs to `.dsf`, `.dff`, `.wv`, `FLAC`, `WAV` (24-bit or 32-bit float), `DXD (352.8 kHz/24)`, `ALAC (.m4a)`, or `AIFF`, with selectable gain (`+0/+3/+6 dB`), ultrasonic LPF (`24/30/40 kHz`), true-peak Clip Guard, ITU BS.775 downmix, DC block, phase invert, CUE sheets, and ReplayGain 2.0 + `DYNAMIC_RANGE` tags.
-- **Audition Player:** Single-instance playback engine supporting **WASAPI Shared**, **WASAPI Exclusive**, **WASAPI DoP v1.1 (bit-exact DSD over PCM with unity gain lock)**, and native **Windows ASIO** (`audio_out.c`), plus Expert **A/B Master vs Raw** auditioning.
+- **Authoring & Mastering DSP:** Create 2.0 Stereo, 4.0/5.0/5.1 Multichannel, or Dual-Area Scarlet Book SACD ISOs from `.dsf`, `.dff`, `.wv`, `.flac`, `.wav`, `.aiff`, `.m4a`, `.cue`, or lossless ISO track selections. Built-in C Sigma-Delta Modulator (`5th CRFB`, `5th Gentle`, `7th CRFB`, `8th CLANS`, plus custom JSON profiles) with FTZ/DAZ denormal protection and Mastering DSP controls: **Pre-SDM Lookahead Limiter & Soft-Clipper**, **HDCD 16-bit/44.1 kHz Auto-Decode Gate**, **IEC 60908 (50/15 us) CD De-Emphasis + CUE `FLAGS PRE`**, and **EBU R128 Target LUFS** normalization (`Album LUFS` or `Track LUFS`).
+- **Workspace DSD Transcoder:** Dedicated Expert Workspace tab (`⇄ DSD Transcoder`) for batch transcoding DSD128/256/512 and hi-res PCM / HDCD / Pre-Emphasis sources into SACD-compliant DSD64 (`.dsf` or `.wv`).
+- **Extraction & DSP:** Extract SACD ISOs to `.dsf`, `.dff`, `.wv`, `FLAC`, `WAV` (24-bit or 32-bit float), `DXD (352.8 kHz/24)`, `ALAC (.m4a)`, or `AIFF`, with selectable gain (`+0/+3/+6 dB`), ultrasonic LPF (`24/30/40 kHz`), true-peak Clip Guard & Soft-Clipper (`-0.1 dBFS`), Target LUFS (`Album`/`Track`), IEC 60908 de-emphasis, ITU BS.775 downmix, DC block, phase invert, CUE sheets, and ReplayGain 2.0 + `DYNAMIC_RANGE` tags.
+- **Single-Instance Audition Player:** Thread-safe global single-instance playback engine (preventing overlapping concurrent playback streams across tracks and restarts) supporting **WASAPI Shared**, **WASAPI Exclusive**, **WASAPI DoP v1.1 (bit-exact DSD over PCM with unity gain lock)**, and native **Windows ASIO** (`audio_out.c`), plus Expert **A/B Master vs Raw** auditioning.
 - **Archival Inspector & Batch Workflow:** ISO verification, canonical MSB-first DSD SHA-256/MD5 fingerprinting (`ISO == DSF == DFF == WV`), in-place Scarlet Book tag editor (`ISRC`, `Songwriter`, `Arranger`, `Cover Art`), DST shrink, 2064B→2048B conversion, unattended `.sacdbatch` queue, and auto-ingesting Watch Folder.
 
 ---
@@ -20,9 +21,9 @@ SACD-Studio/
 ├── gui.py                         # Compatibility launcher for sacd_studio.ui.main_window
 ├── sacd_studio/
 │   ├── core/                      # ISO builder, extractor, reauthor, editor, DSD/DST/CUE/FLAC engines
-│   ├── dsp/                       # C sigma-delta & EDC source (sdm5.c), ctypes loader, analyzer, loudness
-│   ├── services/                  # Audio player + WASAPI/ASIO C backend (audio_out.c), MusicBrainz, settings, Watch Folder
-│   └── ui/                        # CustomTkinter palette, tabs, modal dialogs, widgets, main window
+│   ├── dsp/                       # C sigma-delta & EDC source (sdm5.c), mastering DSP, analyzer, loudness
+│   ├── services/                  # Single-instance audio player + WASAPI/ASIO C backend (audio_out.c), MusicBrainz, settings, Watch Folder
+│   └── ui/                        # CustomTkinter palette, tabs (Create, Extract, Inspect, Batch, Transcoder), dialogs, widgets, main window
 ├── scripts/
 │   ├── build_native.py            # Build C shared libraries (sdm5 + Windows audio_out.dll)
 │   └── fetch_tools.py             # Download & SHA-256 verify cladst and WavPack binaries

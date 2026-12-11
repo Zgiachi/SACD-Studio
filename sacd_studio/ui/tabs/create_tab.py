@@ -47,10 +47,15 @@ from sacd_studio.ui.theme import (
     BTN_SEC,
     BTN_SEC_HOVER,
     CH_MAP_GUI_MAP,
+    DEEMPH_MODE_GUI_MAP,
     DSD_PRESET_GUI_MAP,
+    HDCD_MODE_GUI_MAP,
+    LUFS_MODE_GUI_MAP,
+    PRE_SDM_LIMITER_GUI_MAP,
     SDM_DITHER_GUI_MAP,
     SDM_ORDER_GUI_MAP,
     SUPPORTED_AUDIO_EXTS,
+    TARGET_LUFS_GUI_MAP,
     TEXT_DANGER,
     TEXT_DIM,
     TEXT_MAIN,
@@ -342,8 +347,49 @@ class CreateTabMixin:
             width=136, height=24, corner_radius=6, fg_color=BTN_SEC, button_color=BTN_SEC_HOVER,
         ).pack(side="left")
 
+        self.create_dsp_row3 = ctk.CTkFrame(out_card, fg_color="transparent")
+        self.create_dsp_row3.grid(row=6, column=0, sticky="ew", padx=16, pady=(1, 6))
+
+        sub3a = ctk.CTkFrame(self.create_dsp_row3, fg_color="transparent")
+        sub3a.pack(fill="x", pady=(0, 3))
+        ctk.CTkLabel(
+            sub3a, text="Pre-SDM:", font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_MUTED,
+        ).pack(side="left", padx=(0, 4))
+        ctk.CTkOptionMenu(
+            sub3a, values=list(PRE_SDM_LIMITER_GUI_MAP.keys()), variable=self.var_pre_sdm_limiter,
+            width=134, height=24, corner_radius=6, fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
+        ).pack(side="left", padx=(0, 8))
+        ctk.CTkLabel(
+            sub3a, text="LUFS:", font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_MUTED,
+        ).pack(side="left", padx=(0, 4))
+        ctk.CTkOptionMenu(
+            sub3a, values=list(TARGET_LUFS_GUI_MAP.keys()), variable=self.var_target_lufs,
+            width=114, height=24, corner_radius=6, fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
+        ).pack(side="left", padx=(0, 6))
+        ctk.CTkOptionMenu(
+            sub3a, values=list(LUFS_MODE_GUI_MAP.keys()), variable=self.var_lufs_mode,
+            width=96, height=24, corner_radius=6, fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
+        ).pack(side="left")
+
+        sub3b = ctk.CTkFrame(self.create_dsp_row3, fg_color="transparent")
+        sub3b.pack(fill="x")
+        ctk.CTkLabel(
+            sub3b, text="HDCD:", font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_MUTED,
+        ).pack(side="left", padx=(0, 4))
+        ctk.CTkOptionMenu(
+            sub3b, values=list(HDCD_MODE_GUI_MAP.keys()), variable=self.var_hdcd_mode,
+            width=130, height=24, corner_radius=6, fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
+        ).pack(side="left", padx=(0, 10))
+        ctk.CTkLabel(
+            sub3b, text="De-Emph:", font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_MUTED,
+        ).pack(side="left", padx=(0, 4))
+        ctk.CTkOptionMenu(
+            sub3b, values=list(DEEMPH_MODE_GUI_MAP.keys()), variable=self.var_deemph_mode,
+            width=128, height=24, corner_radius=6, fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
+        ).pack(side="left")
+
         build_row = ctk.CTkFrame(out_card, fg_color="transparent")
-        build_row.grid(row=6, column=0, sticky="ew", padx=16, pady=(2, 4))
+        build_row.grid(row=7, column=0, sticky="ew", padx=16, pady=(2, 4))
         build_row.columnconfigure(0, weight=1)
 
         self.progress = ctk.CTkProgressBar(build_row, height=10, corner_radius=5, fg_color=BG_INPUT, progress_color=ACCENT)
@@ -374,7 +420,7 @@ class CreateTabMixin:
         ctk.CTkLabel(
             out_card, textvariable=self.var_status, font=ctk.CTkFont(family="Segoe UI", size=11),
             text_color=TEXT_MUTED, anchor="w",
-        ).grid(row=7, column=0, sticky="ew", padx=16, pady=(0, 10))
+        ).grid(row=8, column=0, sticky="ew", padx=16, pady=(0, 10))
 
         return page
 
@@ -438,6 +484,7 @@ class CreateTabMixin:
                     "iso_start_lsn": int(getattr(e.track, "iso_start_lsn", 0) or 0),
                     "iso_length_lsn": int(getattr(e.track, "iso_length_lsn", 0) or 0),
                     "iso_is_dst": bool(getattr(e.track, "iso_is_dst", False)),
+                    "pre_emphasis": bool(getattr(e.track, "pre_emphasis", False)),
                 }
                 for e in entries
             ]
@@ -460,6 +507,11 @@ class CreateTabMixin:
             "dc_block": bool(self.var_dc_block.get()),
             "phase_invert": bool(self.var_phase_invert.get()),
             "ch_map": self.var_ch_map.get(),
+            "pre_sdm_limiter": self.var_pre_sdm_limiter.get(),
+            "target_lufs": self.var_target_lufs.get(),
+            "lufs_mode": self.var_lufs_mode.get(),
+            "hdcd_mode": self.var_hdcd_mode.get(),
+            "deemph_mode": self.var_deemph_mode.get(),
             "gapless": self.var_gapless.get(),
             "crossfade": self.var_crossfade.get(),
             "stereo": _ser(self.stereo_entries),
@@ -512,6 +564,16 @@ class CreateTabMixin:
                 self.var_phase_invert.set(bool(data["phase_invert"]))
             if data.get("ch_map") in CH_MAP_GUI_MAP:
                 self.var_ch_map.set(data["ch_map"])
+            if data.get("pre_sdm_limiter") in PRE_SDM_LIMITER_GUI_MAP:
+                self.var_pre_sdm_limiter.set(data["pre_sdm_limiter"])
+            if data.get("target_lufs") in TARGET_LUFS_GUI_MAP:
+                self.var_target_lufs.set(data["target_lufs"])
+            if data.get("lufs_mode") in LUFS_MODE_GUI_MAP:
+                self.var_lufs_mode.set(data["lufs_mode"])
+            if data.get("hdcd_mode") in HDCD_MODE_GUI_MAP:
+                self.var_hdcd_mode.set(data["hdcd_mode"])
+            if data.get("deemph_mode") in DEEMPH_MODE_GUI_MAP:
+                self.var_deemph_mode.set(data["deemph_mode"])
             if "gapless" in data:
                 self.var_gapless.set(bool(data["gapless"]))
             if "crossfade" in data:
@@ -542,6 +604,7 @@ class CreateTabMixin:
                         iso_start_lsn=int(it.get("iso_start_lsn", 0) or 0),
                         iso_length_lsn=int(it.get("iso_length_lsn", 0) or 0),
                         iso_is_dst=bool(it.get("iso_is_dst", False)),
+                        pre_emphasis=bool(it.get("pre_emphasis", False)),
                     )
                     out.append(TrackEntry(path=it["path"], track=trk))
                 return out
@@ -981,6 +1044,11 @@ class CreateTabMixin:
         dc_block = bool(self.var_dc_block.get())
         phase_invert = bool(self.var_phase_invert.get())
         channel_map = CH_MAP_GUI_MAP.get(self.var_ch_map.get(), "default")
+        pre_sdm_limiter = PRE_SDM_LIMITER_GUI_MAP.get(self.var_pre_sdm_limiter.get(), "off")
+        target_lufs = TARGET_LUFS_GUI_MAP.get(self.var_target_lufs.get(), None)
+        lufs_mode = LUFS_MODE_GUI_MAP.get(self.var_lufs_mode.get(), "album")
+        hdcd_mode = HDCD_MODE_GUI_MAP.get(self.var_hdcd_mode.get(), "off")
+        deemphasis_mode = DEEMPH_MODE_GUI_MAP.get(self.var_deemph_mode.get(), "off")
         workers = self._workers()
         custom_profile = self.custom_sdm_profile if sdm_order == "custom" else None
         stereo_tracks = [e.track for e in self.stereo_entries]
@@ -1022,6 +1090,11 @@ class CreateTabMixin:
                     phase_invert=phase_invert,
                     channel_map=channel_map,
                     workers=workers,
+                    pre_sdm_limiter=pre_sdm_limiter,
+                    hdcd_mode=hdcd_mode,
+                    deemphasis_mode=deemphasis_mode,
+                    target_lufs=target_lufs,
+                    lufs_mode=lufs_mode,
                 )
                 self.after(0, lambda: self._on_build_done(out_path, None))
             except Exception as exc:

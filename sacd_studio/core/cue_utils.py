@@ -26,6 +26,7 @@ class CueTrackSpec:
     songwriter: str = ""
     pregap_sec: float = 0.0
     index00_sec: Optional[float] = None
+    pre_emphasis: bool = False
 
 
 def _parse_cue_time(ts: str) -> float:
@@ -101,7 +102,11 @@ def parse_cue_sheet(cue_path: str) -> List[CueTrackSpec]:
                 "start_sec": 0.0,
                 "index00_sec": None,
                 "pregap_sec": 0.0,
+                "pre_emphasis": False,
             }
+        elif upper.startswith("FLAGS ") and cur_trk is not None:
+            if "PRE" in upper.split()[1:]:
+                cur_trk["pre_emphasis"] = True
         elif upper.startswith("TITLE "):
             val = _unquote(line[6:])
             if cur_trk is None:
@@ -158,6 +163,7 @@ def parse_cue_sheet(cue_path: str) -> List[CueTrackSpec]:
                 songwriter=trk["songwriter"],
                 pregap_sec=trk["pregap_sec"],
                 index00_sec=trk["index00_sec"],
+                pre_emphasis=bool(trk.get("pre_emphasis", False)),
             )
         )
     return specs

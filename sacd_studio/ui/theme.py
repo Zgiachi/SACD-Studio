@@ -64,7 +64,28 @@ EXT_FMT_MAP = {
     "AIFF (24-bit)": "aiff",
 }
 PCM_EXT_LABELS = {"FLAC (24-bit)", "WAV (24-bit)", "WAV (32-bit float)", "DXD (352.8k/24)", "ALAC (.m4a)", "AIFF (24-bit)"}
-PCM_LIMITER_MAP = {"Off": "off", "-0.1 dBFS Limiter": "limiter", "Auto-Safe Gain": "auto_safe"}
+PCM_LIMITER_MAP = {
+    "Off": "off",
+    "-0.1 dBFS Limiter": "limiter",
+    "Soft-Clip (-0.1 dB)": "soft_clip",
+    "Auto-Safe Gain": "auto_safe",
+}
+PRE_SDM_LIMITER_GUI_MAP = {
+    "Off": "off",
+    "Soft-Clip (-0.5 dB)": "soft_clip",
+    "Limiter (-1.0 dB)": "limiter",
+    "SACD-Safe (-3.0 dB)": "sacd_safe",
+}
+HDCD_MODE_GUI_MAP = {"Off": "off", "Auto (16b/44.1k)": "auto", "Force": "force"}
+DEEMPH_MODE_GUI_MAP = {"Off": "off", "Auto (CUE/Tag)": "auto", "Force": "force"}
+TARGET_LUFS_GUI_MAP = {
+    "Off": None,
+    "-23 LUFS (EBU)": -23.0,
+    "-18 LUFS": -18.0,
+    "-16 LUFS": -16.0,
+    "-14 LUFS": -14.0,
+}
+LUFS_MODE_GUI_MAP = {"Album LUFS": "album", "Track LUFS": "track"}
 DOWNMIX_GUI_MAP = {"Off (Native Ch)": "off", "ITU BS.775 -> 2.0": "bs775"}
 CH_MAP_GUI_MAP = {"Default Layout": "default", "Swap L/R": "swap_lr", "ITU -> SMPTE (5.1)": "itu_to_smpte"}
 SDM_ORDER_GUI_MAP = {

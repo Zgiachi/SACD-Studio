@@ -111,6 +111,8 @@ def scan_audio_loudness(
     af_prefix: Optional[str] = None,
     ffmpeg_path: Optional[str] = None,
     include_dr: bool = True,
+    start_sec: float = 0.0,
+    end_sec: Optional[float] = None,
 ) -> LoudnessInfo:
     """
     Scan integrated loudness (LUFS), loudness range (LRA), True Peak (dBTP),
@@ -122,8 +124,14 @@ def scan_audio_loudness(
 
     af_chain = f"{af_prefix},ebur128=peak=true:framelog=quiet" if af_prefix else "ebur128=peak=true:framelog=quiet"
     creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    cmd = [ffmpeg, "-v", "info"]
+    if start_sec and float(start_sec) > 0.0:
+        cmd += ["-ss", f"{float(start_sec):.6f}"]
+    if end_sec is not None:
+        cmd += ["-to", f"{float(end_sec):.6f}"]
+    cmd += ["-i", input_path, "-af", af_chain, "-f", "null", "-"]
     res = subprocess.run(
-        [ffmpeg, "-v", "info", "-i", input_path, "-af", af_chain, "-f", "null", "-"],
+        cmd,
         capture_output=True,
         text=True,
         creationflags=creation_flags,
@@ -174,13 +182,23 @@ def scan_audio_loudness(
     )
 
 
+def compute_album_lufs(stats: List[LoudnessInfo]) -> float:
+    """Compute energy-averaged Album Integrated LUFS across non-silent tracks."""
+    if not stats:
+        return -70.0
+    valid = [s.integrated_lufs for s in stats if s.integrated_lufs > -69.5]
+    if not valid:
+        return -70.0
+    energies = [10.0 ** (v / 10.0) for v in valid]
+    avg_energy = sum(energies) / len(energies)
+    return round(10.0 * math.log10(max(avg_energy, 1e-12)), 2)
+
+
 def compute_album_replaygain(stats: List[LoudnessInfo]) -> Tuple[float, float]:
     """Compute energy-averaged Album ReplayGain (dB) and maximum linear true peak."""
     if not stats:
         return 0.0, 0.0
-    energies = [10.0 ** (max(-70.0, s.integrated_lufs) / 10.0) for s in stats]
-    avg_energy = sum(energies) / len(energies)
-    album_lufs = 10.0 * math.log10(max(avg_energy, 1e-12))
+    album_lufs = compute_album_lufs(stats)
     album_gain = round(max(-30.0, min(30.0, -18.0 - album_lufs)), 2)
     album_peak = round(max(s.peak_linear for s in stats), 6)
     return album_gain, album_peak
