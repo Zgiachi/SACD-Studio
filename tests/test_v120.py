@@ -247,7 +247,11 @@ def test_1_py_compile():
     ]
     for fn in py_files:
         py_compile.compile(str(ROOT / fn), doraise=True)
-    print(f"  PASS: {len(py_files)} modules compiled cleanly.")
+    pkg_files = sorted((ROOT / "sacd_studio").rglob("*.py"))
+    assert pkg_files, "Expected modular sacd_studio package files"
+    for pf in pkg_files:
+        py_compile.compile(str(pf), doraise=True)
+    print(f"  PASS: {len(py_files) + len(pkg_files)} modules compiled cleanly.")
 
 
 def test_2_sdm_orders_and_dither():
@@ -674,13 +678,24 @@ def test_11_report_formatter(iso_path: str):
 
 
 def test_12_no_repo_polluted():
-    print("[12/12] Verifying bin/ contains only clean Windows deliverables (no ffmpeg.exe bloat)...")
+    print("[12/12] Verifying Git tracks zero compiled binaries and bin/ contains no ffmpeg.exe bloat...")
+    if (ROOT / ".git").exists():
+        tracked = subprocess.run(
+            ["git", "ls-files"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.splitlines()
+        bad_bins = [p for p in tracked if os.path.splitext(p)[1].lower() in (".exe", ".dll", ".so", ".dylib")]
+        assert not bad_bins, f"Compiled binaries must not be tracked in Git: {bad_bins}"
     bin_dir = ROOT / "bin"
     files = {p.name for p in bin_dir.iterdir() if p.is_file()}
-    assert "sdm5.dll" in files and "cladst.exe" in files and "wavpack.exe" in files and "wvunpack.exe" in files
     assert "ffmpeg.exe" not in files, "ffmpeg.exe should NOT be bundled inside bin/"
     assert not (ROOT / "settings.json").exists(), "settings.json should not be committed in repo"
-    print(f"  PASS: bin/ contents clean: {sorted(files)}")
+    sdm_lib = find_sdm_library()
+    assert sdm_lib and os.path.isfile(sdm_lib), "Local native sdm5 library should be built in bin/"
+    print(f"  PASS: Git has 0 tracked binaries; local bin/ files: {sorted(files)}")
 
 
 def main():

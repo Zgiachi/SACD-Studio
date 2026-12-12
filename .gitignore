@@ -1,10 +1,33 @@
+# Python bytecode / cache
 __pycache__/
 *.py[cod]
+*$py.class
+.pytest_cache/
+
+# Virtual environments
+venv/
+.venv/
+
+# Build & packaging artifacts
 build/
 dist/
 *.spec
+*.log
+
+# Compiled native shared libraries & fetched external binaries (rebuilt or fetched via scripts/)
+bin/*.dll
+bin/*.so
+bin/*.dylib
+bin/*.exe
+bin/cladst
+
+# Local user config & test media files
+settings.json
 *.iso
+*.dsf
+*.dff
+*.flac
+*.wv
+*.wav
 *.zip
 sample_dsf/
-bin/ffmpeg.exe
-bin/ffprobe.exe

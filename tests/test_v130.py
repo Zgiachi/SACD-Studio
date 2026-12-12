@@ -705,8 +705,8 @@ def test_11_metadata_watch_folder_and_sha256_updater(tmp: Path):
     assert svc.scan_once() == 1  # Now drop.iso is stable on 2nd consecutive check
     assert ("drop.iso", "iso") in events
 
-    # Tools & Settings v1.30 defaults
-    assert APP_VERSION == "1.30"
+    # Tools & Settings v1.30+ defaults
+    assert tuple(int(x) for x in APP_VERSION.split(".")) >= (1, 30)
     assert DEFAULT_SETTINGS["ui_mode"] == "basic"
     assert get_parallel_workers(0) >= 1 and get_parallel_workers(3) == 3
 
@@ -759,22 +759,40 @@ def test_11_metadata_watch_folder_and_sha256_updater(tmp: Path):
 
 def test_12_gui_ui_modes_ast_and_cli_e2e(tmp: Path):
     print("[12/12] Testing GUI Basic/Expert Mode AST Integrity + Full v1.30 CLI E2E...")
-    gui_src = (ROOT / "gui.py").read_text(encoding="utf-8")
-    tree = ast.parse(gui_src)
-    classes = {n.name: n for n in tree.body if isinstance(n, ast.ClassDef)}
+    py_compile.compile(str(ROOT / "gui.py"), doraise=True)
+    ui_dir = ROOT / "sacd_studio" / "ui"
+    classes = {}
+    for ui_py in sorted(ui_dir.rglob("*.py")):
+        src = ui_py.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=str(ui_py))
+        for n in tree.body:
+            if isinstance(n, ast.ClassDef):
+                classes[n.name] = n
+
     assert "SacdBuilderApp" in classes
-    app_cls = classes["SacdBuilderApp"]
-    methods = {n.name for n in app_cls.body if isinstance(n, ast.FunctionDef)}
-    for req_fn in ("_set_ui_mode", "_apply_ui_mode", "_add_from_iso", "_open_create_lookup", "_open_create_spectrum", "_open_ext_spectrum", "_open_insp_spectrum", "_save_batch_queue", "_load_batch_queue_from", "_batch_add_transcode_files", "_toggle_watch_folder"):
-        assert req_fn in methods, f"Missing method on SacdBuilderApp: {req_fn}"
+    app_mix_names = ("SacdBuilderApp", "CreateTabMixin", "ExtractTabMixin", "InspectTabMixin", "BatchTabMixin", "TranscodeTabMixin", "AuditionBarMixin")
+    methods = set()
+    for cname in app_mix_names:
+        assert cname in classes, f"Missing UI class {cname}"
+        methods.update(n.name for n in classes[cname].body if isinstance(n, ast.FunctionDef))
 
-    for node in ast.walk(app_cls):
-        if isinstance(node, ast.Call):
-            for kw in node.keywords:
-                if kw.arg == "command" and isinstance(kw.value, ast.Attribute) and isinstance(kw.value.value, ast.Name) and kw.value.value.id == "self":
-                    assert kw.value.attr in methods, f"Unwired callback command=self.{kw.value.attr}"
+    for req_fn in (
+        "_set_ui_mode", "_apply_ui_mode", "_add_from_iso", "_open_create_lookup",
+        "_open_create_spectrum", "_open_ext_spectrum", "_open_insp_spectrum",
+        "_save_batch_queue", "_load_batch_queue_from", "_batch_add_transcode_files",
+        "_toggle_watch_folder",
+    ):
+        assert req_fn in methods, f"Missing method on SacdBuilderApp/Mixins: {req_fn}"
 
-    assert "BASIC_EXT_FMTS" in gui_src and "EXPERT_EXT_FMTS" in gui_src
+    for cname in app_mix_names:
+        for node in ast.walk(classes[cname]):
+            if isinstance(node, ast.Call):
+                for kw in node.keywords:
+                    if kw.arg == "command" and isinstance(kw.value, ast.Attribute) and isinstance(kw.value.value, ast.Name) and kw.value.value.id == "self":
+                        assert kw.value.attr in methods, f"Unwired callback {cname}: command=self.{kw.value.attr}"
+
+    theme_src = (ui_dir / "theme.py").read_text(encoding="utf-8")
+    assert "BASIC_EXT_FMTS" in theme_src and "EXPERT_EXT_FMTS" in theme_src
 
     env = os.environ.copy()
 
