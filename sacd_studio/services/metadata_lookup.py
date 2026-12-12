@@ -12,7 +12,7 @@ from typing import Dict, List, Optional
 from sacd_studio.core.sacd_builder import GENRE_CHOICES
 from sacd_studio.services.tools_manager import APP_VERSION
 
-USER_AGENT = f"SACD-Studio/{APP_VERSION} (https://github.com/Zgiachi/SACD-Studio)"
+USER_AGENT = f"SACD-Studio/{APP_VERSION} (https://github.com/zgiachi2005/SACD-Studio)"
 
 
 def _mb_get_json(url: str, timeout: int = 10) -> dict:

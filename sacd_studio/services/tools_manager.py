@@ -19,7 +19,7 @@ import zipfile
 from typing import Dict, List, Optional, Tuple
 
 APP_VERSION = "1.40"
-GITHUB_REPO = "Zgiachi/SACD-Studio"
+GITHUB_REPO = "zgiachi2005/SACD-Studio"
 
 DEFAULT_SETTINGS = {
     "ui_mode": "basic",
