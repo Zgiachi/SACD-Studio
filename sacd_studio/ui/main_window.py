@@ -566,11 +566,15 @@ class SacdBuilderApp(
                 self.create_cp_row.grid()
                 self.sw_gapless.pack(side="left", padx=(0, 14))
                 self.xfade_wrap.pack(side="left")
+                if hasattr(self, "create_dsp_summary_row"):
+                    self.create_dsp_summary_row.grid()
             else:
                 self.meta_pub_cat_row.grid_remove()
                 self.create_cp_row.grid_remove()
                 self.sw_gapless.pack_forget()
                 self.xfade_wrap.pack_forget()
+                if hasattr(self, "create_dsp_summary_row"):
+                    self.create_dsp_summary_row.grid_remove()
 
         # View 2: Extract SACD ISO
         if hasattr(self, "btn_ext_scan"):
