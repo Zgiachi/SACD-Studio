@@ -22,21 +22,25 @@ class LoudnessInfo:
     peak_linear: float
     dr_score: float = 0.0
     crest_db: float = 0.0
+    dr_left: float = 0.0
+    dr_right: float = 0.0
+    peak_left_dbfs: float = -120.0
+    peak_right_dbfs: float = -120.0
 
 
-def compute_dr_from_pcm(samples_f32: np.ndarray, sample_rate: int = 44100) -> Tuple[float, float]:
+def compute_dr_details_from_pcm(samples_f32: np.ndarray, sample_rate: int = 44100) -> dict:
     """
-    Compute TT-DR / Dynamic Range (DR score) and overall Crest Factor (dB)
-    from float32 PCM samples shape `(n_frames, channels)`.
+    Compute TT-DR / Dynamic Range (overall + per-channel L/R), Crest Factor (dB),
+    and per-channel Peak (dBFS) from float32 PCM samples shape `(n_frames, channels)`.
     """
     if samples_f32.size == 0:
-        return 0.0, 0.0
+        return {"dr_score": 0.0, "crest_db": 0.0, "dr_channels": [], "peak_channels_dbfs": []}
     arr = np.asarray(samples_f32, dtype=np.float64)
     if arr.ndim == 1:
         arr = arr[:, None]
     n_frames, channels = arr.shape
     if n_frames == 0 or channels == 0:
-        return 0.0, 0.0
+        return {"dr_score": 0.0, "crest_db": 0.0, "dr_channels": [], "peak_channels_dbfs": []}
 
     # Global Crest Factor
     g_peak = float(np.max(np.abs(arr)))
@@ -46,9 +50,14 @@ def compute_dr_from_pcm(samples_f32: np.ndarray, sample_rate: int = 44100) -> Tu
     block_len = max(1, int(round(3.0 * sample_rate)))
     n_blocks = max(1, n_frames // block_len)
     dr_vals: List[float] = []
+    peak_vals_db: List[float] = []
 
     for c in range(channels):
         sig = arr[:, c]
+        ch_peak = float(np.max(np.abs(sig)))
+        ch_peak_db = round(20.0 * math.log10(ch_peak), 2) if ch_peak > 1e-12 else -120.0
+        peak_vals_db.append(ch_peak_db)
+
         block_rms: List[float] = []
         block_peaks: List[float] = []
         if n_frames < block_len:
@@ -68,6 +77,7 @@ def compute_dr_from_pcm(samples_f32: np.ndarray, sample_rate: int = 44100) -> Tu
                     block_rms.append(rms)
                     block_peaks.append(pk)
         if not block_rms:
+            dr_vals.append(0.0)
             continue
         rms_sorted = sorted(block_rms, reverse=True)
         n_top = max(1, int(round(0.2 * len(rms_sorted))))
@@ -75,10 +85,59 @@ def compute_dr_from_pcm(samples_f32: np.ndarray, sample_rate: int = 44100) -> Tu
         peaks_sorted = sorted(block_peaks, reverse=True)
         ref_peak = peaks_sorted[1] if len(peaks_sorted) >= 2 else peaks_sorted[0]
         dr_ch = 20.0 * math.log10(max(ref_peak, 1e-12) / max(top_rms, 1e-12))
-        dr_vals.append(max(0.0, dr_ch))
+        dr_vals.append(round(max(0.0, dr_ch), 2))
 
-    dr_score = round(sum(dr_vals) / len(dr_vals), 2) if dr_vals else 0.0
-    return dr_score, crest_db
+    nonzero_drs = [v for v in dr_vals if v > 0.0]
+    dr_score = round(sum(nonzero_drs) / len(nonzero_drs), 2) if nonzero_drs else 0.0
+    return {
+        "dr_score": dr_score,
+        "crest_db": crest_db,
+        "dr_channels": dr_vals,
+        "peak_channels_dbfs": peak_vals_db,
+    }
+
+
+def compute_dr_from_pcm(samples_f32: np.ndarray, sample_rate: int = 44100) -> Tuple[float, float]:
+    """
+    Compute TT-DR / Dynamic Range (DR score) and overall Crest Factor (dB)
+    from float32 PCM samples shape `(n_frames, channels)`.
+    """
+    det = compute_dr_details_from_pcm(samples_f32, sample_rate=sample_rate)
+    return float(det["dr_score"]), float(det["crest_db"])
+
+
+def scan_file_dr_details(
+    input_path: str,
+    af_prefix: Optional[str] = None,
+    ffmpeg_path: Optional[str] = None,
+    start_sec: float = 0.0,
+    end_sec: Optional[float] = None,
+) -> dict:
+    """Decode audio via FFmpeg at 44.1 kHz float32 (max 10 min) and compute full L/R DR + Peak details."""
+    ffmpeg = ffmpeg_path or find_tool_binary("ffmpeg")
+    if not ffmpeg:
+        return {"dr_score": 0.0, "crest_db": 0.0, "dr_channels": [], "peak_channels_dbfs": []}
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    cmd = [ffmpeg, "-v", "error"]
+    if start_sec and float(start_sec) > 0.0:
+        cmd += ["-ss", f"{float(start_sec):.6f}"]
+    if end_sec is not None:
+        cmd += ["-to", f"{float(end_sec):.6f}"]
+    else:
+        cmd += ["-t", "600"]
+    cmd += ["-i", input_path]
+    if af_prefix:
+        cmd += ["-af", af_prefix]
+    cmd += ["-ac", "2", "-ar", "44100", "-f", "f32le", "pipe:1"]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=creation_flags)
+    raw, _err = proc.communicate()
+    if proc.returncode != 0 or len(raw) < 8:
+        return {"dr_score": 0.0, "crest_db": 0.0, "dr_channels": [], "peak_channels_dbfs": []}
+    arr = np.frombuffer(raw, dtype="<f4")
+    n = len(arr) // 2
+    if n == 0:
+        return {"dr_score": 0.0, "crest_db": 0.0, "dr_channels": [], "peak_channels_dbfs": []}
+    return compute_dr_details_from_pcm(arr[: n * 2].reshape(n, 2), 44100)
 
 
 def scan_file_dr(
@@ -87,23 +146,8 @@ def scan_file_dr(
     ffmpeg_path: Optional[str] = None,
 ) -> Tuple[float, float]:
     """Decode audio via FFmpeg at 44.1 kHz float32 (max 10 min) and compute `(dr_score, crest_db)`."""
-    ffmpeg = ffmpeg_path or find_tool_binary("ffmpeg")
-    if not ffmpeg:
-        return 0.0, 0.0
-    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    cmd = [ffmpeg, "-v", "error", "-t", "600", "-i", input_path]
-    if af_prefix:
-        cmd += ["-af", af_prefix]
-    cmd += ["-ac", "2", "-ar", "44100", "-f", "f32le", "pipe:1"]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=creation_flags)
-    raw, _err = proc.communicate()
-    if proc.returncode != 0 or len(raw) < 8:
-        return 0.0, 0.0
-    arr = np.frombuffer(raw, dtype="<f4")
-    n = len(arr) // 2
-    if n == 0:
-        return 0.0, 0.0
-    return compute_dr_from_pcm(arr[: n * 2].reshape(n, 2), 44100)
+    det = scan_file_dr_details(input_path, af_prefix=af_prefix, ffmpeg_path=ffmpeg_path)
+    return float(det["dr_score"]), float(det["crest_db"])
 
 
 def scan_audio_loudness(
@@ -116,7 +160,7 @@ def scan_audio_loudness(
 ) -> LoudnessInfo:
     """
     Scan integrated loudness (LUFS), loudness range (LRA), True Peak (dBTP),
-    and Dynamic Range (DR14 / crest factor) via FFmpeg.
+    and Dynamic Range (DR14 / L-R DR / crest factor) via FFmpeg.
     """
     ffmpeg = ffmpeg_path or find_tool_binary("ffmpeg")
     if not ffmpeg:
@@ -165,11 +209,29 @@ def scan_audio_loudness(
     peak_lin = round(10.0 ** (peak_db / 20.0), 6) if peak_db > -120.0 else 0.0
 
     dr_score, crest_db = (0.0, 0.0)
+    dr_left, dr_right = (0.0, 0.0)
+    peak_left_db, peak_right_db = (-120.0, -120.0)
     if include_dr:
         try:
-            dr_score, crest_db = scan_file_dr(input_path, af_prefix=af_prefix, ffmpeg_path=ffmpeg)
+            det = scan_file_dr_details(
+                input_path,
+                af_prefix=af_prefix,
+                ffmpeg_path=ffmpeg,
+                start_sec=start_sec,
+                end_sec=end_sec,
+            )
+            dr_score = float(det.get("dr_score", 0.0))
+            crest_db = float(det.get("crest_db", 0.0))
+            dr_ch = det.get("dr_channels") or []
+            pk_ch = det.get("peak_channels_dbfs") or []
+            if len(dr_ch) >= 1:
+                dr_left = float(dr_ch[0])
+                dr_right = float(dr_ch[1] if len(dr_ch) >= 2 else dr_ch[0])
+            if len(pk_ch) >= 1:
+                peak_left_db = float(pk_ch[0])
+                peak_right_db = float(pk_ch[1] if len(pk_ch) >= 2 else pk_ch[0])
         except Exception:
-            dr_score, crest_db = (0.0, 0.0)
+            pass
 
     return LoudnessInfo(
         integrated_lufs=round(lufs, 2),
@@ -179,6 +241,10 @@ def scan_audio_loudness(
         peak_linear=peak_lin,
         dr_score=dr_score,
         crest_db=crest_db,
+        dr_left=dr_left,
+        dr_right=dr_right,
+        peak_left_dbfs=peak_left_db,
+        peak_right_dbfs=peak_right_db,
     )
 
 
@@ -222,41 +288,62 @@ def format_dr_report_text(
     album_lufs: float,
     max_peak_db: float,
     app_version: str = "1.40",
+    album_dr_left_exact: Optional[float] = None,
+    album_dr_right_exact: Optional[float] = None,
+    max_left_peak_db: Optional[float] = None,
+    max_right_peak_db: Optional[float] = None,
 ) -> str:
-    """Format a TT-DR14 album + per-track Dynamic Range report as plain text."""
+    """Format a TT-DR14 album + per-track & L/R channel Dynamic Range report as plain text."""
     def _fmt_dur(sec: float) -> str:
         s = max(0, int(round(sec)))
         m, r = divmod(s, 60)
         return f"{m:02d}:{r:02d}"
 
+    sep = "=" * 116
+    dash = "-" * 116
     lines = [
-        "=" * 84,
+        sep,
         f"SACD Studio v{app_version} — Dynamic Range (TT-DR14) Report",
-        "=" * 84,
+        sep,
         f"Album / Source : {album_title}",
         f"Artist         : {album_artist or 'Unknown Artist'}",
         f"Path           : {source_path}",
         f"Tracks         : {len(rows)}",
-        "-" * 84,
-        f"{'DR':<7} {'Peak (dBTP)':<13} {'Loudness':<14} {'Crest':<11} {'Time':<8} {'Track'}",
-        "-" * 84,
+        dash,
+        f"{'DR':<6} {'L / R DR':<11} {'Left Peak':<13} {'Right Peak':<13} {'True Peak':<13} {'Loudness':<13} {'Crest':<10} {'Time':<7} {'Track'}",
+        dash,
     ]
     for r in rows:
         dr_int = int(round(float(r.get("dr_score", 0.0))))
         dr_str = f"DR{dr_int}" if dr_int > 0 else "DR0"
+        dr_l = int(round(float(r.get("dr_left", r.get("dr_score", 0.0)))))
+        dr_r = int(round(float(r.get("dr_right", r.get("dr_score", 0.0)))))
+        lr_dr_str = f"DR{dr_l}/DR{dr_r}"
+        l_pk_str = f"{float(r.get('peak_left_dbfs', -120.0)):+.2f} dBFS"
+        r_pk_str = f"{float(r.get('peak_right_dbfs', -120.0)):+.2f} dBFS"
         pk_str = f"{float(r.get('true_peak_dbfs', -120.0)):+.2f} dBTP"
         lufs_str = f"{float(r.get('integrated_lufs', -70.0)):.2f} LUFS"
         crest_str = f"{float(r.get('crest_db', 0.0)):.2f} dB"
         dur_str = _fmt_dur(float(r.get("duration_sec", 0.0)))
         title = str(r.get("title", "Track"))
-        lines.append(f"{dr_str:<7} {pk_str:<13} {lufs_str:<14} {crest_str:<11} {dur_str:<8} {title}")
+        lines.append(
+            f"{dr_str:<6} {lr_dr_str:<11} {l_pk_str:<13} {r_pk_str:<13} {pk_str:<13} {lufs_str:<13} {crest_str:<10} {dur_str:<7} {title}"
+        )
+
+    l_exact = float(album_dr_left_exact if album_dr_left_exact is not None else album_dr_exact)
+    r_exact = float(album_dr_right_exact if album_dr_right_exact is not None else album_dr_exact)
+    l_round = int(round(l_exact))
+    r_round = int(round(r_exact))
+    max_l = float(max_left_peak_db if max_left_peak_db is not None else max_peak_db)
+    max_r = float(max_right_peak_db if max_right_peak_db is not None else max_peak_db)
 
     lines.extend([
-        "-" * 84,
+        dash,
         f"Official Album DR : DR{album_dr_rounded}  (Exact Mean: {album_dr_exact:.2f})",
+        f"Channel Album DR  : Left DR{l_round} ({l_exact:.2f})  |  Right DR{r_round} ({r_exact:.2f})",
         f"Album Loudness    : {album_lufs:.2f} LUFS",
-        f"Max True Peak     : {max_peak_db:+.2f} dBTP",
-        "=" * 84,
+        f"Max Peak          : {max_peak_db:+.2f} dBTP  (Left: {max_l:+.2f} dBFS | Right: {max_r:+.2f} dBFS)",
+        sep,
         "",
     ])
     return "\n".join(lines)
@@ -314,6 +401,10 @@ def generate_album_dr_report(
                 "title": f"{idx + 1:02d} - {trk.title}",
                 "duration_sec": float(trk.duration_sec),
                 "dr_score": float(st.dr_score),
+                "dr_left": float(st.dr_left),
+                "dr_right": float(st.dr_right),
+                "peak_left_dbfs": float(st.peak_left_dbfs),
+                "peak_right_dbfs": float(st.peak_right_dbfs),
                 "crest_db": float(st.crest_db),
                 "integrated_lufs": float(st.integrated_lufs),
                 "true_peak_dbfs": float(st.true_peak_dbfs),
@@ -386,6 +477,10 @@ def generate_album_dr_report(
                 "title": _fmt_title(idx + 1, trk.title),
                 "duration_sec": dur,
                 "dr_score": float(st.dr_score),
+                "dr_left": float(st.dr_left),
+                "dr_right": float(st.dr_right),
+                "peak_left_dbfs": float(st.peak_left_dbfs),
+                "peak_right_dbfs": float(st.peak_right_dbfs),
                 "crest_db": float(st.crest_db),
                 "integrated_lufs": float(st.integrated_lufs),
                 "true_peak_dbfs": float(st.true_peak_dbfs),
@@ -402,9 +497,13 @@ def generate_album_dr_report(
 
     valid_drs = [r["dr_score"] for r in rows if r["dr_score"] > 0.0]
     album_dr_exact = round(sum(valid_drs) / len(valid_drs), 2) if valid_drs else 0.0
+    album_dr_left_exact = round(sum(r["dr_left"] for r in rows) / len(rows), 2) if rows else 0.0
+    album_dr_right_exact = round(sum(r["dr_right"] for r in rows) / len(rows), 2) if rows else 0.0
     album_dr_rounded = int(round(album_dr_exact))
     album_lufs = compute_album_lufs(stats)
     max_peak_db = round(max((s.true_peak_dbfs for s in stats), default=-120.0), 2)
+    max_left_peak_db = round(max((r["peak_left_dbfs"] for r in rows), default=-120.0), 2)
+    max_right_peak_db = round(max((r["peak_right_dbfs"] for r in rows), default=-120.0), 2)
 
     txt = format_dr_report_text(
         album_title=album_title,
@@ -416,6 +515,10 @@ def generate_album_dr_report(
         album_lufs=album_lufs,
         max_peak_db=max_peak_db,
         app_version=APP_VERSION,
+        album_dr_left_exact=album_dr_left_exact,
+        album_dr_right_exact=album_dr_right_exact,
+        max_left_peak_db=max_left_peak_db,
+        max_right_peak_db=max_right_peak_db,
     )
     os.makedirs(os.path.dirname(os.path.abspath(output_txt_path)), exist_ok=True)
     with open(output_txt_path, "w", encoding="utf-8") as f:
@@ -432,7 +535,11 @@ def generate_album_dr_report(
         "tracks": rows,
         "album_dr_rounded": album_dr_rounded,
         "album_dr_exact": album_dr_exact,
+        "album_dr_left_exact": album_dr_left_exact,
+        "album_dr_right_exact": album_dr_right_exact,
         "album_lufs": album_lufs,
         "max_peak_db": max_peak_db,
+        "max_left_peak_db": max_left_peak_db,
+        "max_right_peak_db": max_right_peak_db,
     }
 
