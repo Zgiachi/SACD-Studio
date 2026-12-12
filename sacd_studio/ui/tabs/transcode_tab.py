@@ -13,9 +13,11 @@ from sacd_studio.core.dsd_reader import (
     transcode_high_dsd_to_file,
 )
 from sacd_studio.services.tools_manager import save_settings
+from sacd_studio.ui.dialogs import TranscodeDspDialog, attach_tooltip
 from sacd_studio.ui.theme import (
     ACCENT,
     ACCENT_HOVER,
+    ACCENT_SOFT,
     BADGE_FG,
     BG_CARD,
     BG_INPUT,
@@ -187,105 +189,51 @@ class TranscodeTabMixin:
             command=self._tc_browse_outdir,
         ).grid(row=0, column=2, sticky="e")
 
-        # Row 1: Target Format + SDM Order + Dither + Resampler Preset
-        r1 = ctk.CTkFrame(out_card, fg_color="transparent")
-        r1.grid(row=1, column=0, sticky="ew", padx=16, pady=(2, 4))
-        ctk.CTkLabel(r1, text="Target:", font=ctk.CTkFont(size=12), text_color=TEXT_MUTED).pack(side="left", padx=(0, 6))
-        self.opt_tc_fmt = ctk.CTkOptionMenu(
-            r1, variable=self.var_tc_fmt, values=list(TC_FMT_GUI_MAP.keys()), width=128, height=28,
-            fg_color=BG_INPUT, button_color=BTN_SEC, button_hover_color=BTN_SEC_HOVER,
-            font=ctk.CTkFont(size=12),
-        )
-        self.opt_tc_fmt.pack(side="left", padx=(0, 12))
+        self.tc_dsp_summary_row = ctk.CTkFrame(out_card, fg_color="transparent")
+        self.tc_dsp_summary_row.grid(row=1, column=0, sticky="ew", padx=16, pady=(2, 8))
+        self.tc_dsp_summary_row.columnconfigure(1, weight=1)
 
-        ctk.CTkLabel(r1, text="SDM Order:", font=ctk.CTkFont(size=12), text_color=TEXT_MUTED).pack(side="left", padx=(0, 6))
-        self.opt_tc_sdm = ctk.CTkOptionMenu(
-            r1, variable=self.var_tc_sdm_order, values=list(SDM_ORDER_GUI_MAP.keys()), width=148, height=28,
-            fg_color=BG_INPUT, button_color=BTN_SEC, button_hover_color=BTN_SEC_HOVER,
-            font=ctk.CTkFont(size=12), command=self._on_tc_sdm_order_change,
+        self.btn_tc_dsp = ctk.CTkButton(
+            self.tc_dsp_summary_row,
+            text="⚙  Transcoder & DSP...",
+            width=168,
+            height=28,
+            corner_radius=8,
+            fg_color=BTN_SEC,
+            hover_color=BTN_SEC_HOVER,
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            command=self._open_transcode_dsp,
         )
-        self.opt_tc_sdm.pack(side="left", padx=(0, 12))
+        self.btn_tc_dsp.grid(row=0, column=0, sticky="w", padx=(0, 10))
+        attach_tooltip(
+            self.btn_tc_dsp,
+            "Open categorized Transcoder & Mastering DSP settings (Target Format, SDM Order/Dither, Resampler, Gain, Pre-SDM Limiter, Target LUFS, Channel Conditioning, HDCD, and De-Emphasis).",
+        )
 
-        ctk.CTkLabel(r1, text="Dither:", font=ctk.CTkFont(size=12), text_color=TEXT_MUTED).pack(side="left", padx=(0, 6))
-        self.opt_tc_dither = ctk.CTkOptionMenu(
-            r1, variable=self.var_tc_sdm_dither, values=list(SDM_DITHER_GUI_MAP.keys()), width=116, height=28,
-            fg_color=BG_INPUT, button_color=BTN_SEC, button_hover_color=BTN_SEC_HOVER,
-            font=ctk.CTkFont(size=12),
+        tc_pill_frame = ctk.CTkFrame(
+            self.tc_dsp_summary_row,
+            fg_color=ACCENT_SOFT,
+            border_color=BORDER,
+            border_width=1,
+            corner_radius=12,
         )
-        self.opt_tc_dither.pack(side="left", padx=(0, 12))
+        tc_pill_frame.grid(row=0, column=1, sticky="ew")
+        self.lbl_tc_dsp_pill = ctk.CTkLabel(
+            tc_pill_frame,
+            textvariable=self.var_tc_dsp_pill,
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            text_color=BADGE_FG,
+            anchor="w",
+        )
+        self.lbl_tc_dsp_pill.pack(fill="x", padx=10, pady=4)
+        self._tc_pill_tip_objs = attach_tooltip(
+            [tc_pill_frame, self.lbl_tc_dsp_pill],
+            "Active Transcoder & Mastering DSP settings. Click 'Transcoder & DSP...' to configure.",
+        )
 
-        ctk.CTkLabel(r1, text="Resampler:", font=ctk.CTkFont(size=12), text_color=TEXT_MUTED).pack(side="left", padx=(0, 6))
-        self.opt_tc_preset = ctk.CTkOptionMenu(
-            r1, variable=self.var_tc_dsd_preset, values=list(DSD_PRESET_GUI_MAP.keys()), width=136, height=28,
-            fg_color=BG_INPUT, button_color=BTN_SEC, button_hover_color=BTN_SEC_HOVER,
-            font=ctk.CTkFont(size=12),
-        )
-        self.opt_tc_preset.pack(side="left")
-
-        # Row 2: Mastering DSP (Pre-SDM Limiter, Target LUFS, HDCD, De-Emphasis, Gain, Signal Checks)
-        r2 = ctk.CTkFrame(out_card, fg_color="transparent")
-        r2.grid(row=2, column=0, sticky="ew", padx=16, pady=(2, 4))
-        ctk.CTkLabel(r2, text="Pre-SDM:", font=ctk.CTkFont(size=12), text_color=TEXT_MUTED).pack(side="left", padx=(0, 5))
-        self.opt_tc_limiter = ctk.CTkOptionMenu(
-            r2, variable=self.var_tc_pre_sdm_limiter, values=list(PRE_SDM_LIMITER_GUI_MAP.keys()),
-            width=142, height=28, fg_color=BG_INPUT, button_color=BTN_SEC, button_hover_color=BTN_SEC_HOVER,
-            font=ctk.CTkFont(size=12),
-        )
-        self.opt_tc_limiter.pack(side="left", padx=(0, 10))
-
-        ctk.CTkLabel(r2, text="Target LUFS:", font=ctk.CTkFont(size=12), text_color=TEXT_MUTED).pack(side="left", padx=(0, 5))
-        self.opt_tc_lufs = ctk.CTkOptionMenu(
-            r2, variable=self.var_tc_target_lufs, values=list(TARGET_LUFS_GUI_MAP.keys()),
-            width=126, height=28, fg_color=BG_INPUT, button_color=BTN_SEC, button_hover_color=BTN_SEC_HOVER,
-            font=ctk.CTkFont(size=12),
-        )
-        self.opt_tc_lufs.pack(side="left", padx=(0, 10))
-
-        ctk.CTkLabel(r2, text="HDCD:", font=ctk.CTkFont(size=12), text_color=TEXT_MUTED).pack(side="left", padx=(0, 5))
-        self.opt_tc_hdcd = ctk.CTkOptionMenu(
-            r2, variable=self.var_tc_hdcd, values=list(HDCD_MODE_GUI_MAP.keys()),
-            width=128, height=28, fg_color=BG_INPUT, button_color=BTN_SEC, button_hover_color=BTN_SEC_HOVER,
-            font=ctk.CTkFont(size=12),
-        )
-        self.opt_tc_hdcd.pack(side="left", padx=(0, 10))
-
-        ctk.CTkLabel(r2, text="De-Emph:", font=ctk.CTkFont(size=12), text_color=TEXT_MUTED).pack(side="left", padx=(0, 5))
-        self.opt_tc_deemph = ctk.CTkOptionMenu(
-            r2, variable=self.var_tc_deemph, values=list(DEEMPH_MODE_GUI_MAP.keys()),
-            width=126, height=28, fg_color=BG_INPUT, button_color=BTN_SEC, button_hover_color=BTN_SEC_HOVER,
-            font=ctk.CTkFont(size=12),
-        )
-        self.opt_tc_deemph.pack(side="left")
-
-        # Row 3: Signal conditioning & Gain
-        r3 = ctk.CTkFrame(out_card, fg_color="transparent")
-        r3.grid(row=3, column=0, sticky="ew", padx=16, pady=(2, 6))
-        self.chk_tc_dc = ctk.CTkCheckBox(
-            r3, text="DC Block", variable=self.var_tc_dc_block, height=24, font=ctk.CTkFont(size=12),
-        )
-        self.chk_tc_dc.pack(side="left", padx=(0, 14))
-        self.chk_tc_phase = ctk.CTkCheckBox(
-            r3, text="Invert Phase", variable=self.var_tc_phase_invert, height=24, font=ctk.CTkFont(size=12),
-        )
-        self.chk_tc_phase.pack(side="left", padx=(0, 14))
-        ctk.CTkLabel(r3, text="Ch Map:", font=ctk.CTkFont(size=12), text_color=TEXT_MUTED).pack(side="left", padx=(0, 5))
-        self.opt_tc_chmap = ctk.CTkOptionMenu(
-            r3, variable=self.var_tc_ch_map, values=list(CH_MAP_GUI_MAP.keys()),
-            width=142, height=28, fg_color=BG_INPUT, button_color=BTN_SEC, button_hover_color=BTN_SEC_HOVER,
-            font=ctk.CTkFont(size=12),
-        )
-        self.opt_tc_chmap.pack(side="left", padx=(0, 12))
-        ctk.CTkLabel(r3, text="Gain:", font=ctk.CTkFont(size=12), text_color=TEXT_MUTED).pack(side="left", padx=(0, 5))
-        self.opt_tc_gain = ctk.CTkOptionMenu(
-            r3, variable=self.var_tc_gain, values=list(TC_GAIN_GUI_MAP.keys()),
-            width=92, height=28, fg_color=BG_INPUT, button_color=BTN_SEC, button_hover_color=BTN_SEC_HOVER,
-            font=ctk.CTkFont(size=12),
-        )
-        self.opt_tc_gain.pack(side="left")
-
-        # Row 4: Progress bar + action buttons
+        # Row 2: Progress bar + action buttons
         act_row = ctk.CTkFrame(out_card, fg_color="transparent")
-        act_row.grid(row=4, column=0, sticky="ew", padx=16, pady=(2, 4))
+        act_row.grid(row=2, column=0, sticky="ew", padx=16, pady=(2, 4))
         act_row.columnconfigure(0, weight=1)
 
         self.tc_progress = ctk.CTkProgressBar(act_row, height=12, progress_color=ACCENT)
@@ -314,14 +262,50 @@ class TranscodeTabMixin:
         )
         self.btn_tc_start.grid(row=0, column=3)
 
-        # Row 5: Status line
+        # Row 3: Status line
         ctk.CTkLabel(
             out_card, textvariable=self.var_tc_status, font=ctk.CTkFont(family="Segoe UI", size=11),
             text_color=TEXT_MUTED, anchor="w",
-        ).grid(row=5, column=0, sticky="ew", padx=16, pady=(0, 10))
+        ).grid(row=3, column=0, sticky="ew", padx=16, pady=(0, 10))
 
         self._refresh_transcode_tree()
+        self._update_tc_dsp_pill()
         return page
+
+    def _open_transcode_dsp(self):
+        TranscodeDspDialog(self, self)
+        self._update_tc_dsp_pill()
+
+    def _update_tc_dsp_pill(self):
+        if not hasattr(self, "var_tc_dsp_pill"):
+            return
+        fmt_short = "DSF" if "DSF" in self.var_tc_fmt.get() else "DFF"
+        sdm_short = self.var_tc_sdm_order.get().replace(" CRFB", "").replace("Custom JSON...", "Custom JSON")
+        parts = [fmt_short, sdm_short, self.var_tc_sdm_dither.get(), self.var_tc_dsd_preset.get()]
+        gain = self.var_tc_gain.get()
+        if gain != "0 dB":
+            parts.append(f"Gain {gain}")
+        lufs = self.var_tc_target_lufs.get()
+        if lufs != "Off":
+            parts.append(lufs)
+        lim = self.var_tc_pre_sdm_limiter.get()
+        if lim != "Off":
+            parts.append(lim)
+        if self.var_tc_hdcd.get() != "Off":
+            parts.append(f"HDCD: {self.var_tc_hdcd.get()}")
+        if self.var_tc_deemph.get() != "Off":
+            parts.append(f"De-Emph: {self.var_tc_deemph.get()}")
+        if self.var_tc_dc_block.get():
+            parts.append("DC Block")
+        if self.var_tc_phase_invert.get():
+            parts.append("Invert Ø")
+        if self.var_tc_ch_map.get() != "Default Layout":
+            parts.append(self.var_tc_ch_map.get())
+        summary = " • ".join(parts)
+        self.var_tc_dsp_pill.set(summary)
+        tip = f"Active Transcoder & Mastering DSP settings:\n{summary}\n\nClick 'Transcoder & DSP...' to edit."
+        for obj in getattr(self, "_tc_pill_tip_objs", ()):
+            obj.set_text(tip)
 
     def _on_tc_sdm_order_change(self, val: str):
         if val == "Custom JSON...":

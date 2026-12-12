@@ -166,6 +166,22 @@ class SacdBuilderApp(
         self.var_ext_target_lufs = tk.StringVar(value="Off")
         self.var_ext_lufs_mode = tk.StringVar(value="Album LUFS")
         self.var_ext_deemph = tk.BooleanVar(value=False)
+        self.var_ext_dsp_pill = tk.StringVar(value="DSD Direct (No PCM DSP)")
+        for _ext_v in (
+            self.var_ext_fmt,
+            self.var_ext_rate,
+            self.var_ext_gain,
+            self.var_ext_lpf,
+            self.var_ext_limiter,
+            self.var_ext_downmix,
+            self.var_ext_dc_block,
+            self.var_ext_phase_invert,
+            self.var_ext_ch_map,
+            self.var_ext_target_lufs,
+            self.var_ext_lufs_mode,
+            self.var_ext_deemph,
+        ):
+            _ext_v.trace_add("write", lambda *_a: self._update_ext_dsp_pill() if hasattr(self, "lbl_ext_dsp_pill") else None)
         self.var_ext_info = tk.StringVar(value="Drop an SACD .iso file here or click Open SACD ISO...")
         self.var_ext_status = tk.StringVar(value="Ready.")
 
@@ -202,6 +218,22 @@ class SacdBuilderApp(
         self.var_batch_rg = tk.BooleanVar(value=False)
         self.var_batch_cue = tk.BooleanVar(value=True)
         self.var_batch_shrink = tk.StringVar(value="DST Compress")
+        self.var_batch_pill = tk.StringVar(value="")
+        for _batch_v in (
+            self.var_batch_dst,
+            self.var_batch_sdm,
+            self.var_batch_preset,
+            self.var_batch_fmt,
+            self.var_batch_area,
+            self.var_batch_rate,
+            self.var_batch_gain,
+            self.var_batch_lpf,
+            self.var_batch_limiter,
+            self.var_batch_rg,
+            self.var_batch_cue,
+            self.var_batch_shrink,
+        ):
+            _batch_v.trace_add("write", lambda *_a: self._update_batch_pill() if hasattr(self, "lbl_batch_pill") else None)
         self.var_watch_dir = tk.StringVar(value=self.settings.get("watch_folder", ""))
         self.var_watch_active = tk.BooleanVar(value=False)
         self.var_batch_status = tk.StringVar(value="Ready — Queue album folders, ISOs, or DSD128+ transcodes.")
@@ -224,6 +256,22 @@ class SacdBuilderApp(
         self.var_tc_phase_invert = tk.BooleanVar(value=False)
         self.var_tc_ch_map = tk.StringVar(value="Default Layout")
         self.var_tc_gain = tk.StringVar(value="0 dB")
+        self.var_tc_dsp_pill = tk.StringVar(value="")
+        for _tc_v in (
+            self.var_tc_fmt,
+            self.var_tc_sdm_order,
+            self.var_tc_sdm_dither,
+            self.var_tc_dsd_preset,
+            self.var_tc_pre_sdm_limiter,
+            self.var_tc_target_lufs,
+            self.var_tc_hdcd,
+            self.var_tc_deemph,
+            self.var_tc_dc_block,
+            self.var_tc_phase_invert,
+            self.var_tc_ch_map,
+            self.var_tc_gain,
+        ):
+            _tc_v.trace_add("write", lambda *_a: self._update_tc_dsp_pill() if hasattr(self, "lbl_tc_dsp_pill") else None)
         self.var_tc_count = tk.StringVar(value="0 file(s) queued")
         self.var_tc_status = tk.StringVar(value="Ready — Drop DSD128+ or hi-res PCM files here, or click + Add Files.")
 
@@ -586,9 +634,8 @@ class SacdBuilderApp(
                 self.opt_ext_fmt_expert.pack(side="left")
                 self.sw_ext_embed_cue.pack(side="left", padx=(0, 10))
                 self.sw_ext_single.pack(side="left")
-                self.ext_limiter_wrap.pack(side="left")
-                self.ext_dsp_row.grid()
-                self.opt_pcm_rate.configure(values=["44.1 kHz", "88.2 kHz", "96 kHz", "176.4 kHz", "352.8 kHz (DXD)"])
+                if hasattr(self, "ext_dsp_summary_row"):
+                    self.ext_dsp_summary_row.grid()
             else:
                 self.btn_ext_scan.pack_forget()
                 self.btn_ext_spectrum.pack_forget()
@@ -599,9 +646,8 @@ class SacdBuilderApp(
                     self.var_ext_fmt.set("FLAC (24-bit)")
                 self.sw_ext_embed_cue.pack_forget()
                 self.sw_ext_single.pack_forget()
-                self.ext_limiter_wrap.pack_forget()
-                self.ext_dsp_row.grid_remove()
-                self.opt_pcm_rate.configure(values=["44.1 kHz", "88.2 kHz", "96 kHz", "176.4 kHz"])
+                if hasattr(self, "ext_dsp_summary_row"):
+                    self.ext_dsp_summary_row.grid_remove()
                 if self.var_ext_rate.get() == "352.8 kHz (DXD)":
                     self.var_ext_rate.set("88.2 kHz")
             self._on_ext_fmt_change(self.var_ext_fmt.get())

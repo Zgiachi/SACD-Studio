@@ -44,6 +44,9 @@ class _HoverTooltip:
         widget.bind("<ButtonPress>", self._hide, add="+")
         widget.bind("<Destroy>", self._hide, add="+")
 
+    def set_text(self, text: str):
+        self.text = text
+
     def _schedule(self, _evt=None):
         self._cancel()
         self._after_id = self.widget.after(self.delay_ms, self._show)

@@ -20,9 +20,11 @@ from sacd_studio.core.sacd_extractor import (
 from sacd_studio.core.sacd_reauthor import reauthor_sacd_iso
 from sacd_studio.services.tools_manager import save_settings
 from sacd_studio.services.watch_folder import WatchFolderService
+from sacd_studio.ui.dialogs import BatchOptionsDialog, attach_tooltip
 from sacd_studio.ui.theme import (
     ACCENT,
     ACCENT_HOVER,
+    ACCENT_SOFT,
     BADGE_FG,
     BG_CARD,
     BG_INPUT,
@@ -135,74 +137,50 @@ class BatchTabMixin:
             font=ctk.CTkFont(family="Segoe UI", size=11), command=self._batch_clear_done,
         ).pack(side="right", padx=(0, 5))
 
-        orow2 = ctk.CTkFrame(opt_card, fg_color="transparent")
-        orow2.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 5))
-        ctk.CTkSwitch(
-            orow2, text="Author DST", variable=self.var_batch_dst,
-            progress_color=ACCENT, button_color=TEXT_MAIN,
-            font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_MUTED,
-        ).pack(side="left", padx=(0, 12))
-        ctk.CTkLabel(orow2, text="SDM:", font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_MUTED).pack(side="left", padx=(0, 4))
-        ctk.CTkOptionMenu(
-            orow2, values=[k for k in SDM_ORDER_GUI_MAP if k != "Custom JSON..."], variable=self.var_batch_sdm, width=140, height=26, corner_radius=6,
-            fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
-        ).pack(side="left", padx=(0, 10))
-        ctk.CTkLabel(orow2, text="DSD:", font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_MUTED).pack(side="left", padx=(0, 4))
-        ctk.CTkOptionMenu(
-            orow2, values=list(DSD_PRESET_GUI_MAP.keys()), variable=self.var_batch_preset, width=128, height=26, corner_radius=6,
-            fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
-        ).pack(side="left", padx=(0, 14))
-        ctk.CTkLabel(orow2, text="Shrink:", font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_MUTED).pack(side="left", padx=(0, 4))
-        ctk.CTkOptionMenu(
-            orow2, values=["DST Compress", "Stereo Only", "MCH Only"],
-            variable=self.var_batch_shrink, width=116, height=26, corner_radius=6,
-            fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
-        ).pack(side="left")
+        self.batch_opts_summary_row = ctk.CTkFrame(opt_card, fg_color="transparent")
+        self.batch_opts_summary_row.grid(row=1, column=0, sticky="ew", padx=14, pady=(2, 6))
+        self.batch_opts_summary_row.columnconfigure(1, weight=1)
 
-        orow2b = ctk.CTkFrame(opt_card, fg_color="transparent")
-        orow2b.grid(row=2, column=0, sticky="ew", padx=14, pady=(0, 6))
-        ctk.CTkLabel(orow2b, text="Extract:", font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_MUTED).pack(side="left", padx=(0, 4))
-        ctk.CTkOptionMenu(
-            orow2b, values=EXPERT_EXT_FMTS,
-            variable=self.var_batch_fmt, width=138, height=26, corner_radius=6,
-            fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
-        ).pack(side="left", padx=(0, 5))
-        ctk.CTkOptionMenu(
-            orow2b, values=["Auto", "Stereo", "Multichannel"],
-            variable=self.var_batch_area, width=100, height=26, corner_radius=6,
-            fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
-        ).pack(side="left", padx=(0, 5))
-        ctk.CTkOptionMenu(
-            orow2b, values=["44.1 kHz", "88.2 kHz", "96 kHz", "176.4 kHz", "352.8 kHz (DXD)"],
-            variable=self.var_batch_rate, width=116, height=26, corner_radius=6,
-            fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
-        ).pack(side="left", padx=(0, 5))
-        ctk.CTkOptionMenu(
-            orow2b, values=["+0 dB", "+3 dB", "+6 dB"],
-            variable=self.var_batch_gain, width=72, height=26, corner_radius=6,
-            fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
-        ).pack(side="left", padx=(0, 5))
-        ctk.CTkOptionMenu(
-            orow2b, values=["24 kHz", "30 kHz", "40 kHz", "Off"],
-            variable=self.var_batch_lpf, width=76, height=26, corner_radius=6,
-            fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
-        ).pack(side="left", padx=(0, 5))
-        ctk.CTkOptionMenu(
-            orow2b, values=list(PCM_LIMITER_MAP.keys()),
-            variable=self.var_batch_limiter, width=124, height=26, corner_radius=6,
-            fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
-        ).pack(side="left", padx=(0, 8))
-        ctk.CTkCheckBox(
-            orow2b, text="RG+DR", variable=self.var_batch_rg, width=66,
-            font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_MUTED, fg_color=ACCENT, hover_color=ACCENT_HOVER,
-        ).pack(side="left", padx=(0, 4))
-        ctk.CTkCheckBox(
-            orow2b, text="CUE", variable=self.var_batch_cue, width=52,
-            font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_MUTED, fg_color=ACCENT, hover_color=ACCENT_HOVER,
-        ).pack(side="left")
+        self.btn_batch_opts = ctk.CTkButton(
+            self.batch_opts_summary_row,
+            text="⚙  Batch Job Settings...",
+            width=168,
+            height=28,
+            corner_radius=8,
+            fg_color=BTN_SEC,
+            hover_color=BTN_SEC_HOVER,
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            command=self._open_batch_options,
+        )
+        self.btn_batch_opts.grid(row=0, column=0, sticky="w", padx=(0, 10))
+        attach_tooltip(
+            self.btn_batch_opts,
+            "Open categorized Batch Queue settings (Authoring DST/SDM/Resampler, Shrink Mode, Extraction Format/Area/Rate/Gain/LPF/Clip Guard, ReplayGain, and CUE).",
+        )
+
+        batch_pill_frame = ctk.CTkFrame(
+            self.batch_opts_summary_row,
+            fg_color=ACCENT_SOFT,
+            border_color=BORDER,
+            border_width=1,
+            corner_radius=12,
+        )
+        batch_pill_frame.grid(row=0, column=1, sticky="ew")
+        self.lbl_batch_pill = ctk.CTkLabel(
+            batch_pill_frame,
+            textvariable=self.var_batch_pill,
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            text_color=BADGE_FG,
+            anchor="w",
+        )
+        self.lbl_batch_pill.pack(fill="x", padx=10, pady=4)
+        self._batch_pill_tip_objs = attach_tooltip(
+            [batch_pill_frame, self.lbl_batch_pill],
+            "Active Batch Queue settings. Click 'Batch Job Settings...' to configure.",
+        )
 
         orow3 = ctk.CTkFrame(opt_card, fg_color="transparent")
-        orow3.grid(row=3, column=0, sticky="ew", padx=14, pady=(0, 10))
+        orow3.grid(row=2, column=0, sticky="ew", padx=14, pady=(0, 10))
         orow3.columnconfigure(1, weight=1)
         ctk.CTkLabel(orow3, text="Watch Folder:", font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_MUTED).grid(row=0, column=0, padx=(0, 6))
         ctk.CTkEntry(
@@ -284,7 +262,34 @@ class BatchTabMixin:
             text_color=TEXT_MUTED, anchor="w",
         ).grid(row=1, column=0, sticky="ew", padx=16, pady=(0, 12))
 
+        self._update_batch_pill()
         return page
+
+    def _open_batch_options(self):
+        BatchOptionsDialog(self, self)
+        self._update_batch_pill()
+
+    def _update_batch_pill(self):
+        if not hasattr(self, "var_batch_pill"):
+            return
+        dst_lbl = "DST" if self.var_batch_dst.get() else "Plain DSD"
+        sdm_short = self.var_batch_sdm.get().replace(" CRFB", "")
+        fmt = self.var_batch_fmt.get()
+        fmt_short = "DSF" if "DSF" in fmt else ("DFF" if "DFF" in fmt else fmt.split(" ")[0])
+        parts = [
+            f"Author: {dst_lbl} / {sdm_short}",
+            f"Shrink: {self.var_batch_shrink.get()}",
+            f"Extract: {fmt_short} ({self.var_batch_area.get()}, {self.var_batch_rate.get()}, {self.var_batch_gain.get()})",
+        ]
+        if self.var_batch_rg.get():
+            parts.append("RG+DR")
+        if self.var_batch_cue.get():
+            parts.append("CUE")
+        summary = " • ".join(parts)
+        self.var_batch_pill.set(summary)
+        tip = f"Active Batch Queue settings:\n{summary}\n\nClick 'Batch Job Settings...' to edit."
+        for obj in getattr(self, "_batch_pill_tip_objs", ()):
+            obj.set_text(tip)
 
     def _enqueue_author_folder(self, folder: str):
         folder = os.path.normpath(folder)

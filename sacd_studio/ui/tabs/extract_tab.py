@@ -23,10 +23,11 @@ from sacd_studio.core.sacd_extractor import (
     scan_sacd_area_loudness,
 )
 from sacd_studio.dsp.analyzer import compute_dsd_spectrum_and_waveform
-from sacd_studio.ui.dialogs import SpectrumAnalyzerDialog
+from sacd_studio.ui.dialogs import ExtractDspDialog, SpectrumAnalyzerDialog, attach_tooltip
 from sacd_studio.ui.theme import (
     ACCENT,
     ACCENT_HOVER,
+    ACCENT_SOFT,
     BADGE_FG,
     BASIC_EXT_FMTS,
     BG_CARD,
@@ -250,102 +251,51 @@ class ExtractTabMixin:
             font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_MUTED,
         )
 
-        row2b = ctk.CTkFrame(out_card, fg_color="transparent")
-        row2b.grid(row=3, column=0, sticky="ew", padx=16, pady=(0, 6))
-        ctk.CTkLabel(row2b, text="PCM Options", width=96, anchor="w", font=ctk.CTkFont(family="Segoe UI", size=12), text_color=TEXT_MUTED).pack(side="left")
+        self.ext_dsp_summary_row = ctk.CTkFrame(out_card, fg_color="transparent")
+        self.ext_dsp_summary_row.grid(row=3, column=0, sticky="ew", padx=16, pady=(2, 8))
+        self.ext_dsp_summary_row.columnconfigure(1, weight=1)
 
-        ctk.CTkLabel(row2b, text="Rate:", font=ctk.CTkFont(family="Segoe UI", size=12), text_color=TEXT_MUTED).pack(side="left", padx=(0, 4))
-        self.opt_pcm_rate = ctk.CTkOptionMenu(
-            row2b, values=["44.1 kHz", "88.2 kHz", "96 kHz", "176.4 kHz", "352.8 kHz (DXD)"],
-            variable=self.var_ext_rate, width=124, height=28, corner_radius=8,
-            fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
+        self.btn_ext_dsp = ctk.CTkButton(
+            self.ext_dsp_summary_row,
+            text="⚙  PCM & DSP Settings...",
+            width=168,
+            height=28,
+            corner_radius=8,
+            fg_color=BTN_SEC,
+            hover_color=BTN_SEC_HOVER,
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            command=self._open_extract_dsp,
         )
-        self.opt_pcm_rate.configure(state="disabled")
-        self.opt_pcm_rate.pack(side="left", padx=(0, 10))
+        self.btn_ext_dsp.configure(state="disabled")
+        self.btn_ext_dsp.grid(row=0, column=0, sticky="w", padx=(0, 10))
+        attach_tooltip(
+            self.btn_ext_dsp,
+            "Open categorized PCM Extraction & Mastering DSP settings (Sample Rate, Gain, LPF, Target LUFS, Clip Guard, Downmix, DC Block, Phase, Channel Map, and IEC De-Emphasis).",
+        )
 
-        ctk.CTkLabel(row2b, text="Gain:", font=ctk.CTkFont(family="Segoe UI", size=12), text_color=TEXT_MUTED).pack(side="left", padx=(0, 4))
-        self.opt_pcm_gain = ctk.CTkOptionMenu(
-            row2b, values=["+0 dB", "+3 dB", "+6 dB"],
-            variable=self.var_ext_gain, width=78, height=28, corner_radius=8,
-            fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
+        ext_pill_frame = ctk.CTkFrame(
+            self.ext_dsp_summary_row,
+            fg_color=ACCENT_SOFT,
+            border_color=BORDER,
+            border_width=1,
+            corner_radius=12,
         )
-        self.opt_pcm_gain.configure(state="disabled")
-        self.opt_pcm_gain.pack(side="left", padx=(0, 10))
-
-        ctk.CTkLabel(row2b, text="LPF:", font=ctk.CTkFont(family="Segoe UI", size=12), text_color=TEXT_MUTED).pack(side="left", padx=(0, 4))
-        self.opt_pcm_lpf = ctk.CTkOptionMenu(
-            row2b, values=["24 kHz", "30 kHz", "40 kHz", "Off"],
-            variable=self.var_ext_lpf, width=82, height=28, corner_radius=8,
-            fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
+        ext_pill_frame.grid(row=0, column=1, sticky="ew")
+        self.lbl_ext_dsp_pill = ctk.CTkLabel(
+            ext_pill_frame,
+            textvariable=self.var_ext_dsp_pill,
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            text_color=BADGE_FG,
+            anchor="w",
         )
-        self.opt_pcm_lpf.configure(state="disabled")
-        self.opt_pcm_lpf.pack(side="left", padx=(0, 10))
-
-        self.ext_limiter_wrap = ctk.CTkFrame(row2b, fg_color="transparent")
-        ctk.CTkLabel(self.ext_limiter_wrap, text="Clip Guard:", font=ctk.CTkFont(family="Segoe UI", size=12), text_color=TEXT_MUTED).pack(side="left", padx=(0, 4))
-        self.opt_pcm_limiter = ctk.CTkOptionMenu(
-            self.ext_limiter_wrap, values=list(PCM_LIMITER_MAP.keys()),
-            variable=self.var_ext_limiter, width=136, height=28, corner_radius=8,
-            fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
+        self.lbl_ext_dsp_pill.pack(fill="x", padx=10, pady=4)
+        self._ext_dsp_pill_tip_objs = attach_tooltip(
+            [ext_pill_frame, self.lbl_ext_dsp_pill],
+            "Active PCM & Mastering DSP settings. Click 'PCM & DSP Settings...' to configure.",
         )
-        self.opt_pcm_limiter.configure(state="disabled")
-        self.opt_pcm_limiter.pack(side="left")
-
-        self.ext_dsp_row = ctk.CTkFrame(out_card, fg_color="transparent")
-        self.ext_dsp_row.grid(row=4, column=0, sticky="ew", padx=16, pady=(0, 8))
-
-        dsp_r1 = ctk.CTkFrame(self.ext_dsp_row, fg_color="transparent")
-        dsp_r1.pack(fill="x")
-        ctk.CTkLabel(dsp_r1, text="Mastering DSP", width=96, anchor="w", font=ctk.CTkFont(family="Segoe UI", size=12), text_color=TEXT_MUTED).pack(side="left")
-        self.opt_ext_downmix = ctk.CTkOptionMenu(
-            dsp_r1, values=list(DOWNMIX_GUI_MAP.keys()), variable=self.var_ext_downmix,
-            width=152, height=26, corner_radius=6, fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
-        )
-        self.opt_ext_downmix.configure(state="disabled")
-        self.opt_ext_downmix.pack(side="left", padx=(0, 10))
-        self.chk_ext_dc = ctk.CTkCheckBox(
-            dsp_r1, text="DC Block", variable=self.var_ext_dc_block, width=82,
-            font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_MUTED, fg_color=ACCENT, hover_color=ACCENT_HOVER,
-        )
-        self.chk_ext_dc.configure(state="disabled")
-        self.chk_ext_dc.pack(side="left", padx=(0, 8))
-        self.chk_ext_phase = ctk.CTkCheckBox(
-            dsp_r1, text="Invert Ø", variable=self.var_ext_phase_invert, width=78,
-            font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_MUTED, fg_color=ACCENT, hover_color=ACCENT_HOVER,
-        )
-        self.chk_ext_phase.configure(state="disabled")
-        self.chk_ext_phase.pack(side="left", padx=(0, 8))
-        self.opt_ext_chmap = ctk.CTkOptionMenu(
-            dsp_r1, values=list(CH_MAP_GUI_MAP.keys()), variable=self.var_ext_ch_map,
-            width=136, height=26, corner_radius=6, fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
-        )
-        self.opt_ext_chmap.configure(state="disabled")
-        self.opt_ext_chmap.pack(side="left")
-
-        dsp_r2 = ctk.CTkFrame(self.ext_dsp_row, fg_color="transparent")
-        dsp_r2.pack(fill="x", pady=(4, 0))
-        ctk.CTkLabel(dsp_r2, text="Loudness / CD", width=96, anchor="w", font=ctk.CTkFont(family="Segoe UI", size=12), text_color=TEXT_MUTED).pack(side="left")
-        self.opt_ext_target_lufs = ctk.CTkOptionMenu(
-            dsp_r2, values=list(TARGET_LUFS_GUI_MAP.keys()), variable=self.var_ext_target_lufs,
-            width=126, height=26, corner_radius=6, fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
-        )
-        self.opt_ext_target_lufs.configure(state="disabled")
-        self.opt_ext_target_lufs.pack(side="left", padx=(0, 8))
-        self.opt_ext_lufs_mode = ctk.CTkOptionMenu(
-            dsp_r2, values=list(LUFS_MODE_GUI_MAP.keys()), variable=self.var_ext_lufs_mode,
-            width=112, height=26, corner_radius=6, fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
-        )
-        self.opt_ext_lufs_mode.configure(state="disabled")
-        self.opt_ext_lufs_mode.pack(side="left", padx=(0, 12))
-        self.chk_ext_deemph = ctk.CTkCheckBox(
-            dsp_r2, text="IEC De-Emphasis", variable=self.var_ext_deemph, width=128,
-            font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_MUTED, fg_color=ACCENT, hover_color=ACCENT_HOVER,
-        )
-        self.chk_ext_deemph.configure(state="disabled")
-        self.chk_ext_deemph.pack(side="left")
 
         row3 = ctk.CTkFrame(out_card, fg_color="transparent")
-        row3.grid(row=5, column=0, sticky="ew", padx=16, pady=(2, 6))
+        row3.grid(row=4, column=0, sticky="ew", padx=16, pady=(2, 6))
         row3.columnconfigure(0, weight=1)
 
         self.ext_progress = ctk.CTkProgressBar(row3, height=10, corner_radius=5, fg_color=BG_INPUT, progress_color=ACCENT)
@@ -383,8 +333,9 @@ class ExtractTabMixin:
         ctk.CTkLabel(
             out_card, textvariable=self.var_ext_status, font=ctk.CTkFont(family="Segoe UI", size=11),
             text_color=TEXT_MUTED, anchor="w",
-        ).grid(row=6, column=0, sticky="ew", padx=16, pady=(0, 12))
+        ).grid(row=5, column=0, sticky="ew", padx=16, pady=(0, 10))
 
+        self._update_ext_dsp_pill()
         return page
 
     def _open_iso_for_extract(self):
@@ -476,23 +427,49 @@ class ExtractTabMixin:
 
     def _on_ext_fmt_change(self, val: str):
         is_pcm = val in PCM_EXT_LABELS
-        is_dxd = (val == "DXD (352.8k/24)")
         is_flac = (val == "FLAC (24-bit)")
         supports_rg = val in ("FLAC (24-bit)", "WV (.wv)")
         st_pcm = "normal" if is_pcm else "disabled"
-        self.opt_pcm_rate.configure(state="normal" if (is_pcm and not is_dxd) else "disabled")
-        self.opt_pcm_gain.configure(state=st_pcm)
-        self.opt_pcm_lpf.configure(state=st_pcm)
-        self.opt_pcm_limiter.configure(state=st_pcm)
-        self.opt_ext_downmix.configure(state=st_pcm)
-        self.chk_ext_dc.configure(state=st_pcm)
-        self.chk_ext_phase.configure(state=st_pcm)
-        self.opt_ext_chmap.configure(state=st_pcm)
-        self.opt_ext_target_lufs.configure(state=st_pcm)
-        self.opt_ext_lufs_mode.configure(state=st_pcm)
-        self.chk_ext_deemph.configure(state=st_pcm)
+        if hasattr(self, "btn_ext_dsp"):
+            self.btn_ext_dsp.configure(state=st_pcm)
+        if hasattr(self, "_update_ext_dsp_pill"):
+            self._update_ext_dsp_pill()
         self.sw_ext_embed_cue.configure(state="normal" if is_flac else "disabled")
         self.sw_ext_rg.configure(state="normal" if supports_rg else "disabled")
+
+    def _open_extract_dsp(self):
+        ExtractDspDialog(self, self)
+        self._update_ext_dsp_pill()
+
+    def _update_ext_dsp_pill(self):
+        if not hasattr(self, "var_ext_dsp_pill"):
+            return
+        fmt = self.var_ext_fmt.get()
+        if fmt not in PCM_EXT_LABELS:
+            summary = "DSD Direct (No PCM DSP)"
+            tip = "DSD direct extraction selected. Switch format to FLAC, WAV, DXD, or WV to configure PCM & Mastering DSP."
+        else:
+            rate = "352.8 kHz" if fmt == "DXD (352.8k/24)" else self.var_ext_rate.get()
+            parts = [rate, f"Gain {self.var_ext_gain.get()}", f"LPF {self.var_ext_lpf.get()}"]
+            if self.var_ext_target_lufs.get() != "Off":
+                parts.append(f"{self.var_ext_target_lufs.get()} ({self.var_ext_lufs_mode.get().replace(' LUFS', '')})")
+            if self.var_ext_limiter.get() != "Off":
+                parts.append(self.var_ext_limiter.get())
+            if self.var_ext_downmix.get() != "Off (Native Ch)":
+                parts.append(self.var_ext_downmix.get())
+            if self.var_ext_dc_block.get():
+                parts.append("DC Block")
+            if self.var_ext_phase_invert.get():
+                parts.append("Invert Ø")
+            if self.var_ext_ch_map.get() != "Default Layout":
+                parts.append(self.var_ext_ch_map.get())
+            if self.var_ext_deemph.get():
+                parts.append("IEC De-Emph")
+            summary = " • ".join(parts)
+            tip = f"Active PCM & Mastering DSP settings:\n{summary}\n\nClick 'PCM & DSP Settings...' to edit."
+        self.var_ext_dsp_pill.set(summary)
+        for obj in getattr(self, "_ext_dsp_pill_tip_objs", ()):
+            obj.set_text(tip)
 
     def _play_selected_ext_track(self):
         if not self.ext_disc or not self.ext_disc.areas:
