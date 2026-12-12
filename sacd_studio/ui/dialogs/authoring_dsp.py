@@ -80,12 +80,12 @@ class _HoverTooltip:
             frame,
             text=self.text,
             justify="left",
-            wraplength=420,
+            wraplength=520,
             bg="#1E293B",
             fg="#F1F5F9",
-            font=("Segoe UI", 12),
-            padx=14,
-            pady=10,
+            font=("Segoe UI", 15),
+            padx=16,
+            pady=12,
         )
         lbl.pack()
         self._tip_win = win
