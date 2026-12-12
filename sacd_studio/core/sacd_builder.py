@@ -736,13 +736,23 @@ def _compute_area_lufs_gains(
     cancel_event=None,
     gain_db: float = 0.0,
     auto_headroom: bool = False,
+    pcm_gain_db: float = 0.0,
 ) -> List[float]:
     """Scan integrated loudness / peak headroom across `tracks` and return linear gain shifts in dB."""
     if not tracks:
         return []
     base_gain = float(gain_db or 0.0)
+    pcm_extra = float(pcm_gain_db or 0.0)
+
+    def _per_track_pcm_offset(t: DsdTrack) -> float:
+        if abs(pcm_extra) < 1e-6:
+            return 0.0
+        if getattr(t, "iso_source_path", "") or getattr(t, "channel_data", None):
+            return 0.0
+        return pcm_extra if _is_pcm_file(getattr(t, "source_path", "") or "") else 0.0
+
     if target_lufs is None:
-        if auto_headroom and abs(base_gain) < 1e-6:
+        if auto_headroom and abs(base_gain) < 1e-6 and abs(pcm_extra) < 1e-6:
             hr = _compute_area_auto_headroom_db(
                 tracks,
                 dc_block=dc_block,
@@ -755,7 +765,7 @@ def _compute_area_lufs_gains(
                 cancel_event=cancel_event,
             )
             return [hr] * len(tracks)
-        return [base_gain] * len(tracks)
+        return [base_gain + _per_track_pcm_offset(t) for t in tracks]
 
     tgt = float(target_lufs)
     eff_workers = 1 if workers == 1 else get_parallel_workers(workers)
@@ -930,6 +940,7 @@ def _make_downmixed_stereo_tracks(
     precomputed_gains: Optional[List[float]] = None,
     gain_db: float = 0.0,
     auto_headroom: bool = False,
+    pcm_gain_db: float = 0.0,
 ) -> List[DsdTrack]:
     """Generate Stereo 2.0 tracks from multichannel tracks via ITU-R BS.775 downmix."""
     gains = (
@@ -949,6 +960,7 @@ def _make_downmixed_stereo_tracks(
             cancel_event=cancel_event,
             gain_db=gain_db,
             auto_headroom=auto_headroom,
+            pcm_gain_db=pcm_gain_db,
         )
     )
     stereo_out: List[DsdTrack] = []
@@ -1108,6 +1120,7 @@ def _prepare_area(
     precomputed_gains: Optional[List[float]] = None,
     gain_db: float = 0.0,
     auto_headroom: bool = False,
+    pcm_gain_db: float = 0.0,
 ):
     channels = tracks[0].channels
     for t in tracks:
@@ -1154,6 +1167,7 @@ def _prepare_area(
             cancel_event=cancel_event,
             gain_db=gain_db,
             auto_headroom=auto_headroom,
+            pcm_gain_db=pcm_gain_db,
         )
     )
 
@@ -1505,6 +1519,7 @@ def build_sacd_iso(
     lufs_mode: str = "album",
     gain_db: float = 0.0,
     auto_headroom: bool = False,
+    pcm_gain_db: float = 0.0,
 ):
     """
     Build an SACD ISO from stereo tracks (`tracks`), multichannel tracks (`mch_tracks`), or both.
@@ -1534,7 +1549,7 @@ def build_sacd_iso(
     mch_precomputed_gains: Optional[List[float]] = None
 
     if auto_stereo_downmix and mch_list and not stereo_list:
-        if target_lufs is not None or auto_headroom or abs(float(gain_db or 0.0)) > 1e-6:
+        if target_lufs is not None or auto_headroom or abs(float(gain_db or 0.0)) > 1e-6 or abs(float(pcm_gain_db or 0.0)) > 1e-6:
             mch_precomputed_gains = _compute_area_lufs_gains(
                 mch_list,
                 target_lufs=target_lufs,
@@ -1549,6 +1564,7 @@ def build_sacd_iso(
                 cancel_event=cancel_event,
                 gain_db=gain_db,
                 auto_headroom=auto_headroom,
+                pcm_gain_db=pcm_gain_db,
             )
         stereo_list = _make_downmixed_stereo_tracks(
             mch_list,
@@ -1573,6 +1589,7 @@ def build_sacd_iso(
             precomputed_gains=mch_precomputed_gains,
             gain_db=gain_db,
             auto_headroom=auto_headroom,
+            pcm_gain_db=pcm_gain_db,
         )
         step_cursor += len(mch_list)
 
@@ -1589,7 +1606,7 @@ def build_sacd_iso(
             channel_map=channel_map, workers=workers,
             pre_sdm_limiter=pre_sdm_limiter, hdcd_mode=hdcd_mode, deemphasis_mode=deemphasis_mode,
             target_lufs=target_lufs, lufs_mode=lufs_mode,
-            gain_db=gain_db, auto_headroom=auto_headroom,
+            gain_db=gain_db, auto_headroom=auto_headroom, pcm_gain_db=pcm_gain_db,
         )
         cur_lsn = area1["next_lsn"]
         step_cursor += len(stereo_list)
@@ -1603,7 +1620,7 @@ def build_sacd_iso(
             channel_map=channel_map, workers=workers,
             pre_sdm_limiter=pre_sdm_limiter, hdcd_mode=hdcd_mode, deemphasis_mode=deemphasis_mode,
             target_lufs=target_lufs, lufs_mode=lufs_mode, precomputed_gains=mch_precomputed_gains,
-            gain_db=gain_db, auto_headroom=auto_headroom,
+            gain_db=gain_db, auto_headroom=auto_headroom, pcm_gain_db=pcm_gain_db,
         )
         cur_lsn = area2["next_lsn"]
 

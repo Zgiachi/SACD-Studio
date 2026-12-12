@@ -1066,9 +1066,10 @@ class CreateTabMixin:
         lufs_mode = LUFS_MODE_GUI_MAP.get(self.var_lufs_mode.get(), "album")
         hdcd_mode = HDCD_MODE_GUI_MAP.get(self.var_hdcd_mode.get(), "off")
         deemphasis_mode = DEEMPH_MODE_GUI_MAP.get(self.var_deemph_mode.get(), "off")
-        sel_gain = ALBUM_GAIN_GUI_MAP.get(self.var_album_gain.get(), "auto")
+        sel_gain = ALBUM_GAIN_GUI_MAP.get(self.var_album_gain.get(), "pcm_-6")
         auto_headroom = (sel_gain == "auto")
-        album_gain_db = 0.0 if auto_headroom else float(sel_gain)
+        pcm_gain_db = -6.0 if sel_gain == "pcm_-6" else 0.0
+        album_gain_db = 0.0 if sel_gain in ("auto", "pcm_-6") else float(sel_gain)
         workers = self._workers()
         custom_profile = self.custom_sdm_profile if sdm_order == "custom" else None
         stereo_tracks = [e.track for e in self.stereo_entries]
@@ -1117,6 +1118,7 @@ class CreateTabMixin:
                     lufs_mode=lufs_mode,
                     gain_db=album_gain_db,
                     auto_headroom=auto_headroom,
+                    pcm_gain_db=pcm_gain_db,
                 )
                 self.after(0, lambda: self._on_build_done(out_path, None))
             except Exception as exc:

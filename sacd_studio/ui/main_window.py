@@ -116,7 +116,7 @@ class SacdBuilderApp(
         self.var_lufs_mode = tk.StringVar(value="Album LUFS")
         self.var_hdcd_mode = tk.StringVar(value="Off")
         self.var_deemph_mode = tk.StringVar(value="Off")
-        self.var_album_gain = tk.StringVar(value="Auto (Peak-Safe)")
+        self.var_album_gain = tk.StringVar(value="-6 dB (PCM SACD Ref)")
         self.var_status = tk.StringVar(value="Ready — Drop files/folders/.cue/.sacdproj here, or click + Add Files.")
         self.var_summary = tk.StringVar(value="No areas  •  0 track(s)  •  00:00")
 

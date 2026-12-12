@@ -87,13 +87,14 @@ TARGET_LUFS_GUI_MAP = {
 }
 LUFS_MODE_GUI_MAP = {"Album LUFS": "album", "Track LUFS": "track"}
 ALBUM_GAIN_GUI_MAP = {
+    "-6 dB (PCM SACD Ref)": "pcm_-6",
     "Auto (Peak-Safe)": "auto",
     "0 dB (Unity)": 0.0,
     "-1 dB": -1.0,
     "-2 dB": -2.0,
     "-3 dB": -3.0,
     "-4 dB": -4.0,
-    "-6 dB (SACD Ref)": -6.0,
+    "-6 dB (All Tracks)": -6.0,
     "-9 dB": -9.0,
     "-12 dB": -12.0,
 }

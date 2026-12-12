@@ -1011,7 +1011,35 @@ def test_10_album_headroom_and_transcoder_dark_style(tmp: Path):
     )
     assert res.returncode == 0, f"CLI --auto-headroom failed: {res.stderr}"
     assert verify_sacd_iso(inspect_sacd_iso(iso_cli_hr)).passed
-    print(f"  PASS: Auto Headroom ({s1.true_peak_dbfs:+.2f} dBTP, {s1.integrated_lufs - s2.integrated_lufs:.2f} dB delta) & Studio.Treeview verified.")
+
+    # Standard -6 dB PCM SACD Ref mode: attenuates 0 dBFS PCM to ~-6 dBFS without touching DSD64
+    iso_pcm6 = str(tmp / "album_pcm_minus6.iso")
+    build_sacd_iso(
+        tracks=[probe_dsd_track(w_hot), probe_dsd_track(w_mid)],
+        output_iso_path=iso_pcm6,
+        album_title="PCM -6 dB Ref",
+        album_artist="SDM Safety QA",
+        sdm_order="5th",
+        dsd_preset="fast",
+        pcm_gain_db=-6.0,
+    )
+    disc_pcm6 = inspect_sacd_iso(iso_pcm6)
+    ext_pcm6 = extract_sacd_tracks(
+        disc=disc_pcm6,
+        area=disc_pcm6.areas[0],
+        tracks=disc_pcm6.areas[0].tracks,
+        output_dir=str(tmp / "ext_pcm6"),
+        fmt="wav",
+        pcm_rate=88200,
+        pcm_gain_db=0.0,
+        pcm_lpf_hz=30000,
+    )
+    s1_6 = scan_audio_loudness(ext_pcm6[0], include_dr=False)
+    s2_6 = scan_audio_loudness(ext_pcm6[1], include_dr=False)
+    assert -7.5 <= s1_6.true_peak_dbfs <= -5.5, f"Expected ~-6.2 dBTP with pcm_gain_db=-6.0, got {s1_6.true_peak_dbfs:.2f}"
+    assert abs((s1_6.integrated_lufs - s2_6.integrated_lufs) - 6.02) < 0.7
+
+    print(f"  PASS: Auto Headroom ({s1.true_peak_dbfs:+.2f} dBTP), PCM -6dB ({s1_6.true_peak_dbfs:+.2f} dBTP), & Studio.Treeview verified.")
 
 
 def main():
