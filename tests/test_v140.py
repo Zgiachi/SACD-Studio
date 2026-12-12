@@ -921,6 +921,7 @@ def test_9_audition_global_singleton_workspace_transcoder_and_cli_e2e(tmp: Path)
     assert "ExtractDspDialog" in (ui_dir / "dialogs" / "extract_dsp.py").read_text(encoding="utf-8")
     batch_tab_src = (ui_dir / "tabs" / "batch_tab.py").read_text(encoding="utf-8")
     assert "self.btn_batch_opts" in batch_tab_src and "self.lbl_batch_pill" in batch_tab_src
+    assert "self.btn_batch_dr_meter" in batch_tab_src
     assert "BatchOptionsDialog" in (ui_dir / "dialogs" / "batch_options.py").read_text(encoding="utf-8")
     tc_tab_src = (ui_dir / "tabs" / "transcode_tab.py").read_text(encoding="utf-8")
     assert "self.btn_tc_dsp" in tc_tab_src and "self.lbl_tc_dsp_pill" in tc_tab_src

@@ -3,6 +3,7 @@
 import json
 import os
 import threading
+import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from typing import List
 
@@ -18,6 +19,7 @@ from sacd_studio.core.sacd_extractor import (
     inspect_sacd_iso,
 )
 from sacd_studio.core.sacd_reauthor import reauthor_sacd_iso
+from sacd_studio.dsp.loudness import generate_album_dr_report
 from sacd_studio.services.tools_manager import save_settings
 from sacd_studio.services.watch_folder import WatchFolderService
 from sacd_studio.ui.dialogs import BatchOptionsDialog, attach_tooltip
@@ -119,7 +121,18 @@ class BatchTabMixin:
             fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER, text_color=BADGE_FG,
             font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
             command=self._batch_add_transcode_files,
-        ).pack(side="left", padx=(0, 6))
+        ).pack(side="left", padx=(0, 5))
+        self.btn_batch_dr_meter = ctk.CTkButton(
+            orow1, text="+ DR Meter ▾", width=98, height=30, corner_radius=8,
+            fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER, text_color=BADGE_FG,
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            command=self._batch_add_dr_meter_menu,
+        )
+        self.btn_batch_dr_meter.pack(side="left", padx=(0, 6))
+        attach_tooltip(
+            self.btn_batch_dr_meter,
+            "Queue album folders, multi-album parent folders, or SACD ISOs for Batch TT-DR14 analysis and .txt report export.",
+        )
 
         ctk.CTkButton(
             orow1, text="Remove", width=62, height=30, corner_radius=8,
@@ -529,6 +542,81 @@ class BatchTabMixin:
         self._refresh_batch_tree()
         self.var_batch_status.set(f"Queued {len(paths)} file(s) for DSD64 (.{fmt}) transcoding.")
 
+    def _batch_add_dr_meter_menu(self):
+        menu = tk.Menu(
+            self,
+            tearoff=0,
+            bg=BG_CARD,
+            fg=TEXT_MAIN,
+            activebackground=ACCENT,
+            activeforeground="#ffffff",
+            font=("Segoe UI", 10),
+        )
+        menu.add_command(label="Album Folder...", command=self._batch_add_dr_folder)
+        menu.add_command(label="Multi-Album Parent Folder...", command=self._batch_add_dr_parent_folder)
+        menu.add_command(label="SACD ISO(s)...", command=self._batch_add_dr_isos)
+        try:
+            x = self.btn_batch_dr_meter.winfo_rootx()
+            y = self.btn_batch_dr_meter.winfo_rooty() + self.btn_batch_dr_meter.winfo_height()
+            menu.tk_popup(x, y)
+        finally:
+            menu.grab_release()
+
+    def _enqueue_dr_meter(self, src_path: str):
+        src = os.path.normpath(src_path)
+        if os.path.isfile(src) and src.lower().endswith(".iso"):
+            out_txt = os.path.splitext(src)[0] + "_DR.txt"
+            area_pref = self.var_batch_area.get().lower()
+            opts = {"source_kind": "iso", "area": area_pref}
+        else:
+            out_txt = os.path.join(src, "dr_report.txt")
+            opts = {"source_kind": "folder", "area": "auto"}
+        self.batch_jobs.append(
+            BatchJob(
+                job_type="dr_meter",
+                source=src,
+                output=out_txt,
+                options=opts,
+            )
+        )
+
+    def _batch_add_dr_folder(self):
+        folder = filedialog.askdirectory(title="Select Album Folder for Batch DR Meter (.txt)")
+        if folder:
+            self._enqueue_dr_meter(folder)
+            self._refresh_batch_tree()
+            self.var_batch_status.set(f"Queued '{os.path.basename(folder)}' for DR14 .txt report.")
+
+    def _batch_add_dr_parent_folder(self):
+        parent = filedialog.askdirectory(title="Select Parent Folder Containing Album Subfolders (DR Meter)")
+        if not parent:
+            return
+        added = 0
+        for name in sorted(os.listdir(parent)):
+            sub = os.path.join(parent, name)
+            if not os.path.isdir(sub):
+                continue
+            has_audio = any(
+                os.path.splitext(fn)[1].lower() in (SUPPORTED_AUDIO_EXTS | {".cue"})
+                for fn in os.listdir(sub)
+            )
+            if has_audio:
+                self._enqueue_dr_meter(sub)
+                added += 1
+        self._refresh_batch_tree()
+        self.var_batch_status.set(f"Queued {added} album folder(s) for DR14 .txt export.")
+
+    def _batch_add_dr_isos(self):
+        paths = filedialog.askopenfilenames(
+            title="Select SACD ISOs for Batch DR Meter (.txt)",
+            filetypes=[("SACD ISO Image (*.iso)", "*.iso"), ("All Files", "*.*")],
+        )
+        if paths:
+            for p in paths:
+                self._enqueue_dr_meter(p)
+            self._refresh_batch_tree()
+            self.var_batch_status.set(f"Queued {len(paths)} ISO(s) for DR14 .txt export.")
+
     def _browse_watch_dir(self):
         folder = filedialog.askdirectory(title="Select Watch Folder for Auto-Ingest")
         if not folder:
@@ -622,6 +710,10 @@ class BatchTabMixin:
                     f"DSD64 .{job.options.get('fmt', 'dsf').upper()} "
                     f"({job.options.get('sdm_order', '5th')}, {job.options.get('dsd_preset', 'balanced')})"
                 )
+            elif job.job_type == "dr_meter":
+                t_label = "DR METER"
+                src_kind = job.options.get("source_kind", "folder")
+                opt_str = f"TT-DR14 ({job.options.get('area', 'auto')}) -> .txt" if src_kind == "iso" else "TT-DR14 + LUFS -> .txt"
             elif job.job_type == "clean2048":
                 t_label = "2064→2048"
                 opt_str = "Strip headers/EDC"
@@ -786,6 +878,19 @@ class BatchTabMixin:
                             progress_cb=sub_prog,
                             cancel_event=self.batch_cancel,
                         )
+                    elif job.job_type == "dr_meter":
+                        res_dr = generate_album_dr_report(
+                            source_path=job.source,
+                            output_txt_path=job.output,
+                            area_pref=job.options.get("area", "auto"),
+                            workers=workers,
+                            progress_cb=sub_prog,
+                            cancel_event=self.batch_cancel,
+                        )
+                        job.status = f"Done (DR{res_dr['album_dr_rounded']})"
+                        ok_count += 1
+                        self.after(0, self._refresh_batch_tree)
+                        continue
                     elif job.job_type == "shrink":
                         reauthor_sacd_iso(
                             src_iso_path=job.source,
