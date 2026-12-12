@@ -76,6 +76,22 @@ pytest -v
 
 ---
 
+## Windows SmartScreen & Checksum Verification
+
+The portable `SACD.Studio.exe` distributed on GitHub Releases is built directly from this repository via GitHub Actions, but is not signed with a paid Authenticode certificate. As a result, Windows Defender SmartScreen may show **"Windows protected your PC"** on first launch.
+
+1. **Verify the file hash** against `SACD.Studio.exe.sha256` from the GitHub Release:
+   ```powershell
+   Get-FileHash .\SACD.Studio.exe -Algorithm SHA256
+   ```
+2. **Allow execution:**
+   - In the SmartScreen prompt: click **More info** → **Run anyway**, **or**
+   - Right-click `SACD.Studio.exe` → **Properties** → check **Unblock** → **Apply / OK**, **or**
+   - In PowerShell: `Unblock-File -Path ".\SACD.Studio.exe"`
+3. *(Optional)* You can also inspect the source and run directly via `python main.py`.
+
+---
+
 ## Disclaimer & Intended Use
 
 **SACD Studio** is intended strictly for **legitimate Super Audio CD authoring from user-owned masters (PCM/DSD)** and **personal archival / format preservation**.
