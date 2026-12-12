@@ -1,5 +1,7 @@
 # SACD Studio v1.40 — Mastering & Archival Suite
 
+[![Support on Ko-fi](https://img.shields.io/badge/Ko--fi-Support%20SACD%20Studio-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/zgiachi)
+
 A dark-studio desktop application (CustomTkinter GUI + full CLI) for legitimate **SACD ISO authoring**, **track extraction**, **ultrasonic spectrum / TT-DR14 / EBU R128 analysis**, **lossless DST shrinking & re-authoring**, **bit-exact DSD SHA-256 verification**, **2,064B DVD-ROM EDC validation**, and **bit-exact DoP v1.1 / WASAPI Exclusive / ASIO playback**.
 
 ---
@@ -78,6 +80,14 @@ pytest -v
 
 **SACD Studio** is intended strictly for **legitimate Super Audio CD authoring from user-owned masters (PCM/DSD)** and **personal archival / format preservation**.
 It contains **no copy-protection circumvention, DRM bypass, cryptography keys, or hardware/console exploit mechanisms** (such as PS3/Blu-ray dumping or proprietary decryption routines), and works exclusively with unencrypted Scarlet Book `.iso` images and standard audio formats. Users are responsible for complying with applicable copyright laws.
+
+---
+
+## Support the Project
+
+If you find SACD Studio useful, you can support its development on Ko-fi:
+
+- **Ko-fi:** [https://ko-fi.com/zgiachi](https://ko-fi.com/zgiachi)
 
 ---
 
