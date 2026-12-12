@@ -847,12 +847,21 @@ def test_9_audition_global_singleton_workspace_transcoder_and_cli_e2e(tmp: Path)
             th.join(timeout=12.0)
 
         deadline = time.monotonic() + 8.0
+        settled = False
         while time.monotonic() < deadline:
             cur_global = audio_player_mod._GLOBAL_ACTIVE_PLAYER
             if cur_global is not None and cur_global.get_status()[2] == "playing":
-                break
+                time.sleep(0.1)
+                if (
+                    audio_player_mod._GLOBAL_ACTIVE_PLAYER is cur_global
+                    and cur_global.get_status()[2] == "playing"
+                    and sum(1 for v in active_by_id.values() if v) == 1
+                ):
+                    settled = True
+                    break
             time.sleep(0.02)
 
+        assert settled, f"Global singleton did not settle cleanly: active={active_by_id}"
         assert peak_active[0] <= 1, f"Two QuickAuditionPlayer instances overlapped! peak={peak_active[0]}"
         assert sum(1 for v in active_by_id.values() if v) == 1
         assert audio_player_mod._GLOBAL_ACTIVE_PLAYER in (p1, p2)
@@ -903,8 +912,10 @@ def test_9_audition_global_singleton_workspace_transcoder_and_cli_e2e(tmp: Path)
     main_win_src = (ui_dir / "main_window.py").read_text(encoding="utf-8")
     assert "self.nav_transcode" in main_win_src and "TranscodeTabMixin" in main_win_src
     create_tab_src = (ui_dir / "tabs" / "create_tab.py").read_text(encoding="utf-8")
-    assert "self.create_dsp_row3" in create_tab_src
+    assert "self.btn_authoring_dsp" in create_tab_src and "self.lbl_dsp_pill" in create_tab_src
     assert "tilt_filter" not in create_tab_src and "eq_filter" not in create_tab_src
+    dsp_dlg_src = (ui_dir / "dialogs" / "authoring_dsp.py").read_text(encoding="utf-8")
+    assert "AuthoringDspDialog" in dsp_dlg_src and "_HoverTooltip" in dsp_dlg_src
 
     tc_tree = ast.parse((ui_dir / "tabs" / "transcode_tab.py").read_text(encoding="utf-8"))
     tc_cls = next(n for n in tc_tree.body if isinstance(n, ast.ClassDef) and n.name == "TranscodeTabMixin")

@@ -28,14 +28,17 @@ from sacd_studio.core.sacd_extractor import (
 from sacd_studio.dsp.analyzer import compute_dsd_spectrum_and_waveform, compute_file_analysis
 from sacd_studio.services.tools_manager import save_settings
 from sacd_studio.ui.dialogs import (
+    AuthoringDspDialog,
     EditTrackDialog,
     OnlineLookupDialog,
     PickIsoTracksDialog,
     SpectrumAnalyzerDialog,
+    attach_tooltip,
 )
 from sacd_studio.ui.theme import (
     ACCENT,
     ACCENT_HOVER,
+    ACCENT_SOFT,
     ALBUM_GAIN_GUI_MAP,
     BADGE_FG,
     BG_CARD,
@@ -313,97 +316,50 @@ class CreateTabMixin:
             fg_color=BG_INPUT, border_color=BORDER, text_color=TEXT_MAIN,
         ).pack(side="left")
 
-        self.create_headroom_row = ctk.CTkFrame(out_card, fg_color="transparent")
-        self.create_headroom_row.grid(row=4, column=0, sticky="ew", padx=16, pady=(2, 4))
-        ctk.CTkLabel(
-            self.create_headroom_row, text="Album Gain:", font=ctk.CTkFont(family="Segoe UI", size=12), text_color=TEXT_MUTED,
-        ).pack(side="left", padx=(0, 6))
-        ctk.CTkOptionMenu(
-            self.create_headroom_row, values=list(ALBUM_GAIN_GUI_MAP.keys()), variable=self.var_album_gain,
-            width=154, height=26, corner_radius=6, fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
-        ).pack(side="left", padx=(0, 8))
-        ctk.CTkLabel(
-            self.create_headroom_row, text="(prevents DSD saturation)", font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_DIM,
-        ).pack(side="left")
+        self.create_dsp_summary_row = ctk.CTkFrame(out_card, fg_color="transparent")
+        self.create_dsp_summary_row.grid(row=4, column=0, sticky="ew", padx=16, pady=(4, 6))
+        self.create_dsp_summary_row.columnconfigure(1, weight=1)
 
-        self.create_dsp_row1 = ctk.CTkFrame(out_card, fg_color="transparent")
-        self.create_dsp_row1.grid(row=5, column=0, sticky="ew", padx=16, pady=(2, 3))
-        ctk.CTkOptionMenu(
-            self.create_dsp_row1, values=list(SDM_ORDER_GUI_MAP.keys()), variable=self.var_sdm_order,
-            command=self._on_sdm_order_change,
-            width=144, height=26, corner_radius=6, fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
-        ).pack(side="left", padx=(0, 6))
-        ctk.CTkOptionMenu(
-            self.create_dsp_row1, values=list(SDM_DITHER_GUI_MAP.keys()), variable=self.var_sdm_dither,
-            width=102, height=26, corner_radius=6, fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
-        ).pack(side="left", padx=(0, 6))
-        ctk.CTkOptionMenu(
-            self.create_dsp_row1, values=list(DSD_PRESET_GUI_MAP.keys()), variable=self.var_dsd_preset,
-            width=128, height=26, corner_radius=6, fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
-        ).pack(side="left", padx=(0, 6))
+        self.btn_authoring_dsp = ctk.CTkButton(
+            self.create_dsp_summary_row,
+            text="⚙  Mastering & DSP...",
+            width=154,
+            height=28,
+            corner_radius=8,
+            fg_color=BTN_SEC,
+            hover_color=BTN_SEC_HOVER,
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            command=self._open_authoring_dsp,
+        )
+        self.btn_authoring_dsp.grid(row=0, column=0, sticky="w", padx=(0, 10))
+        attach_tooltip(
+            self.btn_authoring_dsp,
+            "Open categorized Mastering & DSP settings (Album Gain, Target LUFS, Pre-SDM Limiter, SDM Order/Dither, Channel Conditioning, HDCD, and De-Emphasis).",
+        )
 
-        self.create_dsp_row2 = ctk.CTkFrame(out_card, fg_color="transparent")
-        self.create_dsp_row2.grid(row=6, column=0, sticky="ew", padx=16, pady=(1, 6))
-        ctk.CTkCheckBox(
-            self.create_dsp_row2, text="Auto BS.775 2.0", variable=self.var_auto_downmix, width=116,
-            font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_MUTED, fg_color=ACCENT, hover_color=ACCENT_HOVER,
-        ).pack(side="left", padx=(0, 8))
-        ctk.CTkCheckBox(
-            self.create_dsp_row2, text="DC Block", variable=self.var_dc_block, width=82,
-            font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_MUTED, fg_color=ACCENT, hover_color=ACCENT_HOVER,
-        ).pack(side="left", padx=(0, 8))
-        ctk.CTkCheckBox(
-            self.create_dsp_row2, text="Invert Ø", variable=self.var_phase_invert, width=78,
-            font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_MUTED, fg_color=ACCENT, hover_color=ACCENT_HOVER,
-        ).pack(side="left", padx=(0, 8))
-        ctk.CTkOptionMenu(
-            self.create_dsp_row2, values=list(CH_MAP_GUI_MAP.keys()), variable=self.var_ch_map,
-            width=136, height=24, corner_radius=6, fg_color=BTN_SEC, button_color=BTN_SEC_HOVER,
-        ).pack(side="left")
-
-        self.create_dsp_row3 = ctk.CTkFrame(out_card, fg_color="transparent")
-        self.create_dsp_row3.grid(row=7, column=0, sticky="ew", padx=16, pady=(1, 6))
-
-        sub3a = ctk.CTkFrame(self.create_dsp_row3, fg_color="transparent")
-        sub3a.pack(fill="x", pady=(0, 3))
-        ctk.CTkLabel(
-            sub3a, text="Pre-SDM:", font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_MUTED,
-        ).pack(side="left", padx=(0, 4))
-        ctk.CTkOptionMenu(
-            sub3a, values=list(PRE_SDM_LIMITER_GUI_MAP.keys()), variable=self.var_pre_sdm_limiter,
-            width=134, height=24, corner_radius=6, fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
-        ).pack(side="left", padx=(0, 8))
-        ctk.CTkLabel(
-            sub3a, text="LUFS:", font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_MUTED,
-        ).pack(side="left", padx=(0, 4))
-        ctk.CTkOptionMenu(
-            sub3a, values=list(TARGET_LUFS_GUI_MAP.keys()), variable=self.var_target_lufs,
-            width=114, height=24, corner_radius=6, fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
-        ).pack(side="left", padx=(0, 6))
-        ctk.CTkOptionMenu(
-            sub3a, values=list(LUFS_MODE_GUI_MAP.keys()), variable=self.var_lufs_mode,
-            width=96, height=24, corner_radius=6, fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
-        ).pack(side="left")
-
-        sub3b = ctk.CTkFrame(self.create_dsp_row3, fg_color="transparent")
-        sub3b.pack(fill="x")
-        ctk.CTkLabel(
-            sub3b, text="HDCD:", font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_MUTED,
-        ).pack(side="left", padx=(0, 4))
-        ctk.CTkOptionMenu(
-            sub3b, values=list(HDCD_MODE_GUI_MAP.keys()), variable=self.var_hdcd_mode,
-            width=130, height=24, corner_radius=6, fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
-        ).pack(side="left", padx=(0, 10))
-        ctk.CTkLabel(
-            sub3b, text="De-Emph:", font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_MUTED,
-        ).pack(side="left", padx=(0, 4))
-        ctk.CTkOptionMenu(
-            sub3b, values=list(DEEMPH_MODE_GUI_MAP.keys()), variable=self.var_deemph_mode,
-            width=128, height=24, corner_radius=6, fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
-        ).pack(side="left")
+        pill_frame = ctk.CTkFrame(
+            self.create_dsp_summary_row,
+            fg_color=ACCENT_SOFT,
+            border_color=BORDER,
+            border_width=1,
+            corner_radius=12,
+        )
+        pill_frame.grid(row=0, column=1, sticky="ew")
+        self.lbl_dsp_pill = ctk.CTkLabel(
+            pill_frame,
+            textvariable=self.var_dsp_pill,
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            text_color=BADGE_FG,
+            anchor="w",
+        )
+        self.lbl_dsp_pill.pack(fill="x", padx=10, pady=4)
+        self._dsp_pill_tip_objs = attach_tooltip(
+            [pill_frame, self.lbl_dsp_pill],
+            "Active Mastering & DSP settings. Click 'Mastering & DSP...' to configure.",
+        )
 
         build_row = ctk.CTkFrame(out_card, fg_color="transparent")
-        build_row.grid(row=8, column=0, sticky="ew", padx=16, pady=(2, 4))
+        build_row.grid(row=5, column=0, sticky="ew", padx=16, pady=(2, 4))
         build_row.columnconfigure(0, weight=1)
 
         self.progress = ctk.CTkProgressBar(build_row, height=10, corner_radius=5, fg_color=BG_INPUT, progress_color=ACCENT)
@@ -434,9 +390,76 @@ class CreateTabMixin:
         ctk.CTkLabel(
             out_card, textvariable=self.var_status, font=ctk.CTkFont(family="Segoe UI", size=11),
             text_color=TEXT_MUTED, anchor="w",
-        ).grid(row=9, column=0, sticky="ew", padx=16, pady=(0, 10))
+        ).grid(row=6, column=0, sticky="ew", padx=16, pady=(0, 10))
 
+        self._update_dsp_pill()
         return page
+
+    def _open_authoring_dsp(self):
+        AuthoringDspDialog(self, self)
+
+    def _update_dsp_pill(self):
+        gain_lbl = self.var_album_gain.get()
+        gain_short = {
+            "-6 dB (PCM SACD Ref)": "-6 dB PCM",
+            "Auto (Peak-Safe)": "Auto Safe",
+            "0 dB (Unity)": "0 dB",
+            "-6 dB (All Tracks)": "-6 dB All",
+        }.get(gain_lbl, gain_lbl)
+
+        sdm_short = {
+            "5th-Order CRFB": "5th CRFB",
+            "5th-Order Gentle": "5th Gentle",
+            "7th-Order CRFB": "7th CRFB",
+            "8th-Order CLANS": "8th CLANS",
+            "Custom JSON...": "Custom SDM",
+        }.get(self.var_sdm_order.get(), self.var_sdm_order.get())
+
+        parts = [gain_short, sdm_short]
+        dither = self.var_sdm_dither.get()
+        if dither != "TPDF":
+            parts.append(dither)
+        preset = self.var_dsd_preset.get()
+        if preset != "Balanced (SoXR)":
+            parts.append(preset.split(" ")[0])
+        lim = self.var_pre_sdm_limiter.get()
+        if lim != "Off":
+            parts.append(lim.split(" (")[0])
+        lufs = self.var_target_lufs.get()
+        if lufs != "Off":
+            parts.append(f"{lufs.split(' (')[0]} ({self.var_lufs_mode.get().split()[0]})")
+        if self.var_auto_downmix.get():
+            parts.append("BS.775 2.0")
+        if self.var_dc_block.get():
+            parts.append("DC Block")
+        if self.var_phase_invert.get():
+            parts.append("Invert Ø")
+        cmap = self.var_ch_map.get()
+        if cmap != "Default Layout":
+            parts.append(cmap)
+        hdcd = self.var_hdcd_mode.get()
+        if hdcd != "Off":
+            parts.append(f"HDCD:{hdcd.split(' ')[0]}")
+        de = self.var_deemph_mode.get()
+        if de != "Off":
+            parts.append(f"DeEmph:{de.split(' ')[0]}")
+
+        summary = " • ".join(parts)
+        if len(summary) > 56:
+            summary = summary[:53].rstrip() + "…"
+        self.var_dsp_pill.set(summary)
+        if getattr(self, "_dsp_pill_tip_objs", None):
+            full_tip = (
+                f"Album Gain: {gain_lbl}\n"
+                f"SDM: {self.var_sdm_order.get()} / {dither} / {preset}\n"
+                f"Pre-SDM Limiter: {lim} | LUFS: {lufs} ({self.var_lufs_mode.get()})\n"
+                f"Conditioning: BS.775={'On' if self.var_auto_downmix.get() else 'Off'}, "
+                f"DC Block={'On' if self.var_dc_block.get() else 'Off'}, "
+                f"Invert Ø={'On' if self.var_phase_invert.get() else 'Off'}, Map={cmap}\n"
+                f"Decoders: HDCD={hdcd}, De-Emph={de}"
+            )
+            for tip_obj in getattr(self, "_dsp_pill_tip_objs", []):
+                tip_obj.text = full_tip
 
     def _add_meta_row(self, parent, row: int, label: str, var: tk.StringVar, placeholder: str):
         f = ctk.CTkFrame(parent, fg_color="transparent")

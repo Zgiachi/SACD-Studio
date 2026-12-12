@@ -117,6 +117,23 @@ class SacdBuilderApp(
         self.var_hdcd_mode = tk.StringVar(value="Off")
         self.var_deemph_mode = tk.StringVar(value="Off")
         self.var_album_gain = tk.StringVar(value="-6 dB (PCM SACD Ref)")
+        self.var_dsp_pill = tk.StringVar(value="-6 dB PCM • 5th CRFB")
+        for _dsp_v in (
+            self.var_sdm_order,
+            self.var_sdm_dither,
+            self.var_dsd_preset,
+            self.var_auto_downmix,
+            self.var_dc_block,
+            self.var_phase_invert,
+            self.var_ch_map,
+            self.var_pre_sdm_limiter,
+            self.var_target_lufs,
+            self.var_lufs_mode,
+            self.var_hdcd_mode,
+            self.var_deemph_mode,
+            self.var_album_gain,
+        ):
+            _dsp_v.trace_add("write", lambda *_a: self._update_dsp_pill() if hasattr(self, "lbl_dsp_pill") else None)
         self.var_status = tk.StringVar(value="Ready — Drop files/folders/.cue/.sacdproj here, or click + Add Files.")
         self.var_summary = tk.StringVar(value="No areas  •  0 track(s)  •  00:00")
 
@@ -549,19 +566,11 @@ class SacdBuilderApp(
                 self.create_cp_row.grid()
                 self.sw_gapless.pack(side="left", padx=(0, 14))
                 self.xfade_wrap.pack(side="left")
-                self.create_dsp_row1.grid()
-                self.create_dsp_row2.grid()
-                if hasattr(self, "create_dsp_row3"):
-                    self.create_dsp_row3.grid()
             else:
                 self.meta_pub_cat_row.grid_remove()
                 self.create_cp_row.grid_remove()
                 self.sw_gapless.pack_forget()
                 self.xfade_wrap.pack_forget()
-                self.create_dsp_row1.grid_remove()
-                self.create_dsp_row2.grid_remove()
-                if hasattr(self, "create_dsp_row3"):
-                    self.create_dsp_row3.grid_remove()
 
         # View 2: Extract SACD ISO
         if hasattr(self, "btn_ext_scan"):
