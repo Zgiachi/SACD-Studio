@@ -33,8 +33,8 @@ class SpectrumAnalyzerDialog(ctk.CTkToplevel):
         self.chart_ctk_img = None
 
         self.title(f"Spectrum, Waveform & DR14 Analyzer — {title}")
-        self.geometry("920x600")
-        self.minsize(780, 520)
+        self.geometry("1040x680")
+        self.minsize(840, 560)
         self.configure(fg_color=BG_APP)
         self.transient(parent)
 
@@ -149,13 +149,13 @@ class SpectrumAnalyzerDialog(ctk.CTkToplevel):
         curves = self.sdm_curves if self.var_overlay_sdm.get() else None
         pil = render_analysis_image(
             self.analysis,
-            width=860,
-            height=450,
+            width=1960,
+            height=1030,
             lpf_cutoff_hz=self.lpf_cutoff_hz,
             overlay_curves=curves,
         )
         self.rendered_pil = pil
-        self.chart_ctk_img = ctk.CTkImage(light_image=pil, dark_image=pil, size=(860, 450))
+        self.chart_ctk_img = ctk.CTkImage(light_image=pil, dark_image=pil, size=(980, 515))
         self.lbl_chart.configure(image=self.chart_ctk_img, text="")
 
     def _save_png(self):

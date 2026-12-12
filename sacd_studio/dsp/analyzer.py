@@ -18,7 +18,7 @@ from sacd_studio.services.tools_manager import find_tool_binary
 _BIT_REV = bytes(int(f"{b:08b}"[::-1], 2) for b in range(256))
 
 
-def _welch_spectrum_db(sig: np.ndarray, fs: float, max_freq_hz: float, nfft: int = 32768) -> Tuple[np.ndarray, np.ndarray]:
+def _welch_spectrum_db(sig: np.ndarray, fs: float, max_freq_hz: float, nfft: int = 65536, n_out: int = 1200) -> Tuple[np.ndarray, np.ndarray]:
     """Compute Welch-averaged Hann-windowed FFT magnitude spectrum in dBFS up to `max_freq_hz`."""
     if len(sig) < nfft:
         nfft = max(512, 1 << (len(sig).bit_length() - 1))
@@ -45,8 +45,7 @@ def _welch_spectrum_db(sig: np.ndarray, fs: float, max_freq_hz: float, nfft: int
     freqs_sel = freqs[mask]
     mag_db = 10.0 * np.log10(np.maximum(psd[mask], 1e-16))
 
-    # Downsample smoothly onto ~420 visual frequency bins (preserving peaks cleanly)
-    n_out = 420
+    # Downsample smoothly onto high-resolution visual frequency bins (preserving peaks cleanly)
     if len(freqs_sel) > n_out:
         edges = np.linspace(0, len(freqs_sel), n_out + 1, dtype=int)
         f_out = np.empty(n_out, dtype=np.float64)
@@ -59,7 +58,7 @@ def _welch_spectrum_db(sig: np.ndarray, fs: float, max_freq_hz: float, nfft: int
     return freqs_sel, mag_db
 
 
-def _extract_waveform_envelope(samples_f32: np.ndarray, bins: int = 360) -> Tuple[np.ndarray, np.ndarray, np.ndarray, List[int]]:
+def _extract_waveform_envelope(samples_f32: np.ndarray, bins: int = 1200) -> Tuple[np.ndarray, np.ndarray, np.ndarray, List[int]]:
     if samples_f32.size == 0:
         z = np.zeros(bins, dtype=np.float32)
         return z, z, z, []
@@ -246,15 +245,24 @@ def compute_sdm_comparison_curves(
 
 def render_analysis_image(
     analysis: Dict,
-    width: int = 860,
-    height: int = 440,
+    width: int = 1960,
+    height: int = 1030,
     lpf_cutoff_hz: Optional[int] = 30000,
     overlay_curves: Optional[Dict[str, Tuple[np.ndarray, np.ndarray]]] = None,
 ) -> Image.Image:
     """Render dark-studio spectrum + waveform + LUFS/dBTP/DR summary chart as a PIL Image."""
     img = Image.new("RGB", (width, height), "#0d1016")
     draw = ImageDraw.Draw(img, "RGBA")
-    font = ImageFont.load_default()
+    s = max(1.0, min(width / 860.0, height / 450.0))
+    try:
+        font = ImageFont.load_default(size=max(11, int(round(12 * s))))
+        font_hdr = ImageFont.load_default(size=max(12, int(round(13.5 * s))))
+    except TypeError:
+        font = ImageFont.load_default()
+        font_hdr = font
+
+    def _px(v: float) -> int:
+        return int(round(v * s))
 
     # Header banner
     hdr_text = (
@@ -264,77 +272,84 @@ def render_analysis_image(
         f"DR: {analysis.get('dr_score', 0.0):.1f}   |   "
         f"Crest: {analysis.get('crest_db', 0.0):.1f} dB"
     )
-    draw.text((16, 10), hdr_text, fill="#f3f4f6", font=font)
+    draw.text((_px(16), _px(10)), hdr_text, fill="#f3f4f6", font=font_hdr)
 
     # Panel geometry
-    pad_l, pad_r = 54, 20
-    spec_t, spec_b = 34, int(height * 0.62)
-    wave_t, wave_b = spec_b + 30, height - 22
+    pad_l, pad_r = _px(58), _px(22)
+    spec_t, spec_b = _px(36), int(height * 0.62)
+    wave_t, wave_b = spec_b + _px(32), height - _px(26)
     pw = max(100, width - pad_l - pad_r)
     sh = max(60, spec_b - spec_t)
     wh = max(40, wave_b - wave_t)
+    line_w = max(1, int(round(1.6 * s)))
+    grid_w = max(1, int(round(1.0 * s)))
 
     # Top Panel: Spectrum
-    draw.rectangle((pad_l, spec_t, pad_l + pw, spec_b), fill="#111520", outline="#242b3d")
+    draw.rectangle((pad_l, spec_t, pad_l + pw, spec_b), fill="#111520", outline="#242b3d", width=grid_w)
     max_f = float(analysis.get("max_freq_hz") or 120000.0)
     db_min, db_max = -140.0, 0.0
 
     # Audio band shade (0 .. 20 kHz)
     audio_x = pad_l + int(min(1.0, 20000.0 / max_f) * pw)
     draw.rectangle((pad_l + 1, spec_t + 1, audio_x, spec_b - 1), fill=(59, 130, 246, 22))
-    draw.text((pad_l + 6, spec_t + 4), "Audio Band (<= 20 kHz)", fill="#60a5fa", font=font)
+    draw.text((pad_l + _px(8), spec_t + _px(6)), "Audio Band (<= 20 kHz)", fill="#60a5fa", font=font)
 
     # Gridlines (dB & kHz)
     for db_tick in (-20, -40, -60, -80, -100, -120):
         y = spec_t + int((db_max - db_tick) / (db_max - db_min) * sh)
-        draw.line((pad_l, y, pad_l + pw, y), fill="#1e2638", width=1)
-        draw.text((8, y - 6), f"{db_tick}dB", fill="#64748b", font=font)
+        draw.line((pad_l, y, pad_l + pw, y), fill="#1e2638", width=grid_w)
+        draw.text((_px(8), y - _px(7)), f"{db_tick}dB", fill="#64748b", font=font)
 
     step_khz = 20 if max_f > 60000 else 10
     for khz in range(step_khz, int(max_f // 1000) + 1, step_khz):
         x = pad_l + int((khz * 1000.0 / max_f) * pw)
-        draw.line((x, spec_t, x, spec_b), fill="#1e2638", width=1)
-        draw.text((x - 10, spec_b + 4), f"{khz}k", fill="#94a3b8", font=font)
+        draw.line((x, spec_t, x, spec_b), fill="#1e2638", width=grid_w)
+        draw.text((x - _px(10), spec_b + _px(5)), f"{khz}k", fill="#94a3b8", font=font)
 
     # LPF Cutoff Vertical Marker
     if lpf_cutoff_hz and 0 < lpf_cutoff_hz < max_f:
         lx = pad_l + int((lpf_cutoff_hz / max_f) * pw)
-        for yy in range(spec_t, spec_b, 8):
-            draw.line((lx, yy, lx, min(spec_b, yy + 4)), fill="#fbbf24", width=2)
-        draw.text((lx + 4, spec_t + 16), f"LPF {lpf_cutoff_hz // 1000}kHz", fill="#fbbf24", font=font)
+        dash_step = max(6, _px(8))
+        dash_len = max(3, _px(4))
+        for yy in range(spec_t, spec_b, dash_step):
+            draw.line((lx, yy, lx, min(spec_b, yy + dash_len)), fill="#fbbf24", width=line_w)
+        draw.text((lx + _px(6), spec_t + _px(18)), f"LPF {lpf_cutoff_hz // 1000}kHz", fill="#fbbf24", font=font)
 
-    def _plot_curve(f_arr, m_arr, color, cw=2):
+    def _plot_curve(f_arr, m_arr, color, cw=line_w):
         pts = []
         for fv, mv in zip(f_arr, m_arr):
             x = pad_l + int(max(0.0, min(1.0, float(fv) / max_f)) * pw)
             y = spec_t + int(max(0.0, min(1.0, (db_max - float(mv)) / (db_max - db_min))) * sh)
             pts.append((x, y))
         if len(pts) >= 2:
-            draw.line(pts, fill=color, width=cw)
+            draw.line(pts, fill=color, width=cw, joint="curve")
 
     # Main track spectrum
     freqs = analysis.get("freqs_hz")
     mag_db = analysis.get("mag_db")
     if freqs is not None and mag_db is not None and len(freqs) >= 2:
-        _plot_curve(freqs, mag_db, "#38bdf8", cw=2)
+        _plot_curve(freqs, mag_db, "#38bdf8", cw=line_w)
 
     # Optional SDM comparison overlays
     if overlay_curves:
         palette = ["#f472b6", "#34d399", "#fbbf24", "#a78bfa"]
-        leg_x = pad_l + pw - 290
+        leg_x = pad_l + pw - _px(290)
         for idx, (label, (cf, cm)) in enumerate(overlay_curves.items()):
             col = palette[idx % len(palette)]
-            _plot_curve(cf, cm, col, cw=2)
-            draw.rectangle((leg_x, spec_t + 6 + idx * 14, leg_x + 10, spec_t + 14 + idx * 14), fill=col)
-            draw.text((leg_x + 14, spec_t + 4 + idx * 14), f"SDM: {label}", fill=col, font=font)
+            _plot_curve(cf, cm, col, cw=line_w)
+            draw.rectangle(
+                (leg_x, spec_t + _px(6 + idx * 16), leg_x + _px(10), spec_t + _px(15 + idx * 16)),
+                fill=col,
+            )
+            draw.text((leg_x + _px(16), spec_t + _px(4 + idx * 16)), f"SDM: {label}", fill=col, font=font)
 
     # Bottom Panel: Waveform & Clips
-    draw.rectangle((pad_l, wave_t, pad_l + pw, wave_b), fill="#111520", outline="#242b3d")
+    draw.rectangle((pad_l, wave_t, pad_l + pw, wave_b), fill="#111520", outline="#242b3d", width=grid_w)
     mid_y = wave_t + wh // 2
-    draw.line((pad_l, mid_y, pad_l + pw, mid_y), fill="#242b3d", width=1)
-    draw.text((8, wave_t + 2), "+1.0", fill="#64748b", font=font)
-    draw.text((14, mid_y - 6), "0.0", fill="#64748b", font=font)
-    draw.text((8, wave_b - 12), "-1.0", fill="#64748b", font=font)
+    draw.line((pad_l, mid_y, pad_l + pw, mid_y), fill="#242b3d", width=grid_w)
+    draw.text((_px(8), wave_t + _px(2)), "+1.0", fill="#64748b", font=font)
+    draw.text((_px(14), mid_y - _px(7)), "0.0", fill="#64748b", font=font)
+    draw.text((_px(8), wave_b - _px(14)), "-1.0", fill="#64748b", font=font)
 
     w_min = analysis.get("wave_min")
     w_max = analysis.get("wave_max")
@@ -342,15 +357,17 @@ def render_analysis_image(
     clips = set(analysis.get("clip_indices") or [])
     if w_min is not None and len(w_min) > 0:
         n_b = len(w_min)
+        bar_w = max(1, int(round(1.5 * s)))
+        rms_w = max(1, int(round(1.0 * s)))
         for i in range(n_b):
             x = pad_l + int((i / max(1, n_b - 1)) * (pw - 2)) + 1
             y_hi = mid_y - int(max(-1.0, min(1.0, float(w_max[i]))) * (wh * 0.46))
             y_lo = mid_y - int(max(-1.0, min(1.0, float(w_min[i]))) * (wh * 0.46))
             col = "#f87171" if i in clips else "#3b82f6"
-            draw.line((x, y_hi, x, y_lo), fill=col, width=2)
+            draw.line((x, y_hi, x, y_lo), fill=col, width=bar_w)
             r_hi = mid_y - int(min(1.0, float(w_rms[i])) * (wh * 0.46))
             r_lo = mid_y + int(min(1.0, float(w_rms[i])) * (wh * 0.46))
-            draw.line((x, r_hi, x, r_lo), fill="#93c5fd", width=1)
+            draw.line((x, r_hi, x, r_lo), fill="#93c5fd", width=rms_w)
 
-    draw.text((pad_l, wave_b + 4), "Waveform Envelope (Peak / RMS; red = >= -0.1 dBFS hotspot)", fill="#94a3b8", font=font)
+    draw.text((pad_l, wave_b + _px(5)), "Waveform Envelope (Peak / RMS; red = >= -0.1 dBFS hotspot)", fill="#94a3b8", font=font)
     return img
